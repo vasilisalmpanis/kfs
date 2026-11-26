@@ -89,3 +89,18 @@ pub fn del(t: *Timer) bool {
     unlink(base, t);
     return true;
 }
+
+pub fn run() void {
+    const base = bases.ptr();
+    var state = base.lock.lock_irq_disable();
+    while (base.head) |t| {
+        const now = @atomicLoad(u32, &kernel.jiffies.jiffies, .monotonic);
+        if (!timeAfterEq(now, t.expires))
+            break;
+        unlink(base, t);
+        base.lock.unlock_irq_enable(state);
+        t.func(t);
+        state = base.lock.lock_irq_disable();
+    }
+    base.lock.unlock_irq_enable(state);
+}
