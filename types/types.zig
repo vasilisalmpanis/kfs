@@ -1039,6 +1039,15 @@ pub const kernel = struct {
 
     };
 
+    pub const timer = struct {
+        pub const Timer = struct {
+            node : kernel.list.ListHead,
+            expires : u32= 0,
+            func : *const fn(*kernel.timer.Timer) void,
+        };
+
+    };
+
     pub const sched = struct {
     };
 
