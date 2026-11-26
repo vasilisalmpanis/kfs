@@ -4,10 +4,15 @@ const kernel = @import("../main.zig");
 pub const Timer = struct {
     node:       kernel.list.ListHead = kernel.list.ListHead.init(),
     expires:    u32 = 0,
+    cpu:        ?u32 = null,
     func:       *const fn (*Timer) void,
 
     pub fn init(func: *const fn (*Timer) void) Timer {
         return .{ .func = func };
+    }
+
+    pub fn isPending(self: *const Timer) bool {
+        return self.node.next != null;
     }
 };
 
@@ -18,3 +23,69 @@ const TimerBase = struct {
 };
 
 const bases = arch.smp.PerCpu(TimerBase, .{}, opaque {});
+
+pub fn timeAfterEq(a: u32, b: u32) bool {
+    return @as(i32, @bitCast(a -% b)) >= 0;
+}
+
+fn baseOf(t: *Timer) *TimerBase {
+    return bases.ptrOn(t.cpu.?);
+}
+
+fn unlink(base: *TimerBase, t: *Timer) void {
+    if (base.head == t) {
+        base.head = if (t.node.isEmpty())
+            null
+        else
+            t.node.next.?.entry(Timer, "node");
+    }
+    t.node.del();
+}
+
+fn insert(base: *TimerBase, t: *Timer) void {
+    const head = base.head orelse {
+        t.node.setup();
+        base.head = t;
+        return;
+    };
+    var it = head.node.iterator();
+    while (it.next()) |n| {
+        const curr = n.curr.entry(Timer, "node");
+        if (timeAfterEq(t.expires, curr.expires))
+            continue;
+        curr.node.prev.?.add(&t.node);
+        if (curr == head)
+            base.head = t;
+        return;
+    }
+    head.node.addTail(&t.node);
+}
+
+/// Arms the timer and rearms it if it was already
+/// pending.
+pub fn add(t: *Timer, expires: u32) void {
+    if (t.cpu == null)
+        t.cpu = arch.smp.logical_id.get();
+    const base = baseOf(t);
+    const state = base.lock.lock_irq_disable();
+    defer base.lock.unlock_irq_enable(state);
+
+    if (t.isPending())
+        unlink(base, t);
+    t.expires = expires;
+    insert(base, t);
+}
+
+/// Returns true if the timer was pending.
+pub fn del(t: *Timer) bool {
+    if (t.cpu == null)
+        return false;
+    const base = baseOf(t);
+    const state = base.lock.lock_irq_disable();
+    defer base.lock.unlock_irq_enable(state);
+
+    if (!t.isPending())
+        return false;
+    unlink(base, t);
+    return true;
+}
