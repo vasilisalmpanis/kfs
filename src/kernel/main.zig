@@ -28,6 +28,7 @@ pub const kthread = @import("sched/kthread.zig");
 pub const STACK_SIZE = @import("sched/kthread.zig").STACK_SIZE;
 pub const task = @import("./sched/task.zig");
 pub const thread = @import("./sched/thread.zig");
+pub const timer = @import("./sched/timer.zig");
 pub const sched = @import("./sched/scheduler.zig");
 pub const timerHandler = @import("./time/jiffies.zig").timerHandler;
 pub const sleep = @import("./sched/task.zig").sleep;
