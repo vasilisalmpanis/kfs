@@ -1043,6 +1043,7 @@ pub const kernel = struct {
         pub const Timer = struct {
             node : kernel.list.ListHead,
             expires : u32= 0,
+            cpu : ?u32= null,
             func : *const fn(*kernel.timer.Timer) void,
         };
 
