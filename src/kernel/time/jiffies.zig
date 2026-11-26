@@ -40,6 +40,7 @@ pub fn accountTick(regs: *arch.Regs) void {
 }
 
 pub fn timerHandler() void {
+    defer krn.timer.run();
     if (arch.smp.logical_id.get() != 0)
         return ;
 
