@@ -19,10 +19,13 @@ pub fn del(sock: *krn.socket.Socket) void {
     lock.lock();
     defer lock.unlock();
 
-    if (sock.list.isEmpty()) {
-        sockets[sock.protocol] = null;
+    if (sockets[sock.protocol] == sock) {
+        sockets[sock.protocol] = if (sock.list.isEmpty())
+            null
+        else
+            sock.list.next.?.entry(krn.socket.Socket, "list");
     }
-    sock.list.del();    
+    sock.list.del();
 }
 
 pub fn map(
