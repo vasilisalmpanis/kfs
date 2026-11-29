@@ -1034,6 +1034,8 @@ pub const kernel = struct {
             pending : kernel.signals.SigPending,
             group_exit : bool= false,
             group_exit_code : i32= 0,
+            posix_timers : ?*std.sched.thread.PosixTimer= null,
+            real_timer : ?*std.sched.thread.PosixTimer= null,
             rlim : [16]kernel.limit.Rlimit,
         };
 
@@ -1052,6 +1054,7 @@ pub const kernel = struct {
     pub const sched = struct {
     };
 
+    pub extern fn timerHandler(?*anyopaque)void;
     pub const Mutex = struct {
         locked : std.atomic.Value(bool),
     };
@@ -1200,6 +1203,7 @@ pub const kernel = struct {
             idle : u64,
         };
 
+        pub extern fn timerHandler(?*anyopaque)void;
     };
 
     pub const errors = struct {
@@ -1688,6 +1692,11 @@ pub const kernel = struct {
         pub const kernel_timespec64 = extern struct {
             tv_sec : i64,
             tv_nsec : i64,
+        };
+
+        pub const Itimerval = struct {
+            interval : kernel.kernel_timespec,
+            value : kernel.kernel_timespec,
         };
 
     };
