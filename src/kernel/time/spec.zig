@@ -54,3 +54,8 @@ pub const kernel_timespec64 = extern struct {
     tv_sec: i64,
     tv_nsec: i64,
 };
+
+pub const Itimerval = struct {
+    interval:   krn.time.kernel_timespec,
+    value:      krn.time.kernel_timespec,
+};

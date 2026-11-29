@@ -55,7 +55,36 @@ pub fn clock_settime(clock_id: u32, _tp: ?*krn.kernel_timespec) !u32 {
     return errors.EINVAL;
 }
 
-pub fn setitimer() !u32 {
+
+const ITIMER_REAL	    = 0;
+const ITIMER_VIRTUAL	= 1;
+const ITIMER_PROF	    = 2;
+
+pub fn getitimer(which: u32, value: ?*krn.time.Itimerval) !u32 {
+    _ = which;
+    _ = value;
+    return 0;
+}
+
+pub fn setitimer(
+    which: u32,
+    _value: ?*krn.time.Itimerval,
+    old_value: ?*krn.time.Itimerval
+) !u32 {
+    const value = _value orelse
+        return krn.errors.PosixError.EFAULT;
+    _ = old_value;
+    switch (which) {
+        ITIMER_REAL => {
+            if (krn.task.current().thread_data) |td| {
+                td.armRealTimer(value);
+            }
+        },
+        else => {
+            krn.logger.WARN("ITIMER_VIRTUAL and ITIMER_PROF are not impl", .{});
+            return krn.errors.PosixError.EINVAL;
+        }
+    }
     return 0;
 }
 

@@ -1,5 +1,6 @@
 const arch = @import("arch");
 const kernel = @import("../main.zig");
+const drivers = @import("drivers");
 
 pub const Timer = struct {
     node:       kernel.list.ListHead = kernel.list.ListHead.init(),
@@ -9,6 +10,10 @@ pub const Timer = struct {
 
     pub fn init(func: *const fn (*Timer) void) Timer {
         return .{ .func = func };
+    }
+
+    pub fn setup(self: *Timer) void {
+        self.node.setup();
     }
 
     pub fn isPending(self: *const Timer) bool {
@@ -53,7 +58,7 @@ fn insert(base: *TimerBase, t: *Timer) void {
         const curr = n.curr.entry(Timer, "node");
         if (timeAfterEq(t.expires, curr.expires))
             continue;
-        curr.node.prev.?.add(&t.node);
+        curr.node.addTail(&t.node);
         if (curr == head)
             base.head = t;
         return;
@@ -73,7 +78,17 @@ pub fn add(t: *Timer, expires: u32) void {
     if (t.isPending())
         unlink(base, t);
     t.expires = expires;
+    t.setup();
     insert(base, t);
+}
+
+pub fn addTimespec(t: *Timer, timespec: *kernel.time.kernel_timespec) void {
+    const now = @atomicLoad(u32, &kernel.jiffies.jiffies, .monotonic);
+    const secs: u32 = @intCast(timespec.tv_sec);
+    const nsecs: u32 = @intCast(timespec.tv_nsec);
+    const ticks: u32 = nsecs / drivers.pit.ns_in_one_tick;
+    const expires: u32 = now +| (secs *| drivers.pit.HZ) +| ticks;
+    add(t, expires);
 }
 
 /// Returns true if the timer was pending.
