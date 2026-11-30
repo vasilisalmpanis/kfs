@@ -1,6 +1,7 @@
 const arch = @import("arch");
 const kernel = @import("../main.zig");
 const drivers = @import("drivers");
+const std = @import("std");
 
 pub const Timer = struct {
     node:       kernel.list.ListHead = kernel.list.ListHead.init(),
@@ -25,6 +26,7 @@ pub const Timer = struct {
 const TimerBase = struct {
     lock:       kernel.Spinlock = kernel.Spinlock.init(),
     head:       ?*Timer = null,
+    running:    ?*Timer = null,
 };
 
 const bases = arch.smp.PerCpu(TimerBase, .{}, opaque {});
@@ -105,6 +107,24 @@ pub fn del(t: *Timer) bool {
     return true;
 }
 
+pub fn delSync(t: *Timer) bool {
+    if (t.cpu == null)
+        return false;
+    const base = baseOf(t);
+    var state = base.lock.lock_irq_disable();
+    while (base.running == t) {
+        base.lock.unlock_irq_enable(state);
+        while (@atomicLoad(?*Timer, &base.running, .monotonic) == t)
+            std.atomic.spinLoopHint();
+        state = base.lock.lock_irq_disable();
+    }
+    defer base.lock.unlock_irq_enable(state);
+    if (!t.isPending())
+        return false;
+    unlink(base, t);
+    return true;
+}
+
 pub fn run() void {
     const base = bases.ptr();
     var state = base.lock.lock_irq_disable();
@@ -113,9 +133,11 @@ pub fn run() void {
         if (!timeAfterEq(now, t.expires))
             break;
         unlink(base, t);
+        base.running = t;
         base.lock.unlock_irq_enable(state);
         t.func(t);
         state = base.lock.lock_irq_disable();
     }
+    base.running = null;
     base.lock.unlock_irq_enable(state);
 }

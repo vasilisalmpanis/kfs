@@ -108,14 +108,14 @@ pub const ThreadData = struct {
             kernel.logger.WARN("Interval timers are not implemented!", .{});
         if (value.value.tv_nsec == 0 and value.value.tv_sec == 0) {
             if (self.real_timer) |t| {
-                _ = timer.del(&t.timer);
+                _ = timer.delSync(&t.timer);
                 kernel.mm.kfree(t);
                 self.real_timer = null;
             }
             return ;
         }
         if (self.real_timer) |t| {
-            _ = timer.del(&t.timer);
+            _ = timer.delSync(&t.timer);
         }
         const t = self.real_timer orelse blk: {
             const new_timer = PosixTimer.new(self) orelse
@@ -134,13 +134,12 @@ pub const ThreadData = struct {
                 self.posix_timers = t.lst.next.?.entry(PosixTimer, comptime "lst");
             }
             t.lst.del();
-            // TODO: del sync (maybe running)
-            _ = timer.del(&t.timer);
+            _ = timer.delSync(&t.timer);
             kernel.mm.kfree(t);
         }
         if (self.real_timer) |t| {
             self.real_timer = null;
-            _ = timer.del(&t.timer);
+            _ = timer.delSync(&t.timer);
             kernel.mm.kfree(t);
         }
     }
