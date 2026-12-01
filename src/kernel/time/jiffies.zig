@@ -39,7 +39,8 @@ pub fn accountTick(regs: *arch.Regs) void {
     }
 }
 
-pub fn timerHandler() void {
+pub fn timerHandler(_: ?*anyopaque) callconv(.c) void {
+    defer krn.timer.run();
     if (arch.smp.logical_id.get() != 0)
         return ;
 
