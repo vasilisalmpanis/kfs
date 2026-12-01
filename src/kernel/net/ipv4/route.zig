@@ -54,6 +54,7 @@ pub const Route = struct {
     list:       krn.list.ListHead,
     dst:        u32,
     mask:       u32,
+    gateway:    u32,
     flags:      u16,
     dev:        *krn.net.dev.NetDevice,
 
@@ -65,38 +66,82 @@ pub const Route = struct {
 pub var routes: ?*Route = null;
 pub var routes_lock = krn.Mutex.init();
 
+fn bestMatch(
+    daddr: u32,
+    dev: ?*krn.net.dev.NetDevice,
+    connected_only: bool,
+) ?*Route {
+    const head = routes orelse
+        return null;
+    var best: ?*Route = null;
+    var it = head.list.iterator();
+    while (it.next()) |node| {
+        const curr = node.curr.entry(Route, "list");
+        if (daddr & curr.mask != curr.dst)
+            continue;
+        if (dev != null and curr.dev != dev.?)
+            continue;
+        if (connected_only and curr.flags & RTF_GATEWAY != 0)
+            continue;
+        if (best) |b| {
+            if (curr.prefixLen() <= b.prefixLen())
+                continue;
+        }
+        best = curr;
+    }
+    return best;
+}
+
 pub fn add(
-    dev: *krn.net.dev.NetDevice,
+    dev: ?*krn.net.dev.NetDevice,
     dst: u32,
     mask: u32,
+    gateway: u32,
 ) !void {
     if (dst & ~mask != 0)
         return krn.errors.PosixError.EINVAL;
+    if (gateway == 0 and dev == null)
+        return krn.errors.PosixError.ENODEV;
 
     const rt = krn.mm.kmalloc(Route) orelse
         return krn.errors.PosixError.ENOMEM;
+    errdefer krn.mm.kfree(rt);
+
+    routes_lock.lock();
+    defer routes_lock.unlock();
+
+    var out_dev = dev;
+    var flags: u16 = RTF_UP;
+    if (gateway != 0) {
+        const nh = bestMatch(gateway, dev, true) orelse
+            return krn.errors.PosixError.ENETUNREACH;
+        out_dev = nh.dev;
+        flags |= RTF_GATEWAY;
+    }
+    if (mask == 0xFFFF_FFFF)
+        flags |= RTF_HOST;
+
     rt.* = .{
         .list = krn.list.ListHead.init(),
         .dst = dst,
         .mask = mask,
-        .flags = RTF_UP,
-        .dev = dev,
+        .gateway = gateway,
+        .flags = flags,
+        .dev = out_dev.?,
     };
     rt.list.setup();
-    if (mask == 0xFFFF_FFFF)
-        rt.flags |= RTF_HOST;
-
-    routes_lock.lock();
-    defer routes_lock.unlock();
 
     if (routes) |head| {
         var it = head.list.iterator();
         while (it.next()) |node| {
             const curr = node.curr.entry(Route, "list");
-            if (curr.dst == dst and curr.mask == mask and curr.dev == dev) {
-                krn.mm.kfree(rt);
+            if (
+                curr.dst == dst and
+                curr.mask == mask and
+                curr.gateway == gateway and
+                curr.dev == rt.dev
+            )
                 return krn.errors.PosixError.EEXIST;
-            }
         }
         head.list.addTail(&rt.list);
     } else {
@@ -108,26 +153,17 @@ pub fn lookup(daddr: u32) ?*krn.net.dev.NetDevice {
     routes_lock.lock();
     defer routes_lock.unlock();
 
-    const head = routes orelse
-        return null;
-    var best: ?*Route = null;
-    var it = head.list.iterator();
-    while (it.next()) |node| {
-        const curr = node.curr.entry(Route, "list");
-        if (daddr & curr.mask != curr.dst)
-            continue;
-        if (best) |b| {
-            if (curr.prefixLen() <= b.prefixLen())
-                continue;
-        }
-        best = curr;
-    }
-    const rt = best orelse
+    const rt = bestMatch(daddr, null, false) orelse
         return null;
     return rt.dev;
 }
 
-pub fn del(dev: *krn.net.dev.NetDevice, dst: u32, mask: u32) bool {
+pub fn del(
+    dev: ?*krn.net.dev.NetDevice,
+    dst: u32,
+    mask: u32,
+    gateway: ?u32,
+) bool {
     routes_lock.lock();
     defer routes_lock.unlock();
 
@@ -136,7 +172,11 @@ pub fn del(dev: *krn.net.dev.NetDevice, dst: u32, mask: u32) bool {
     var it = head.list.iterator();
     while (it.next()) |node| {
         const curr = node.curr.entry(Route, "list");
-        if (curr.dst != dst or curr.mask != mask or curr.dev != dev)
+        if (curr.dst != dst or curr.mask != mask)
+            continue;
+        if (dev != null and curr.dev != dev.?)
+            continue;
+        if (gateway != null and curr.gateway != gateway.?)
             continue;
         if (routes == curr) {
             routes = if (curr.list.isEmpty())
