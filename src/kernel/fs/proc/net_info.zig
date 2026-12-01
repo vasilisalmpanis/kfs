@@ -104,7 +104,7 @@ fn route_open(base: *kernel.fs.File, inode: *kernel.fs.Inode) anyerror!void {
                 route_format,
                 .{
                     std.mem.sliceTo(&rt.dev.name, 0),
-                    rt.dst, 0, rt.flags, rt.mask
+                    rt.dst, rt.gateway, rt.flags, rt.mask
                 },
             );
         }
@@ -126,7 +126,7 @@ fn route_open(base: *kernel.fs.File, inode: *kernel.fs.Inode) anyerror!void {
                 route_format,
                 .{
                     std.mem.sliceTo(&rt.dev.name, 0),
-                    rt.dst, 0, rt.flags, rt.mask
+                    rt.dst, rt.gateway, rt.flags, rt.mask
                 },
             );
             offset += written.len;
