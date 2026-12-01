@@ -25,8 +25,10 @@
 //   routes the one with the longest prefix wins.
 //   On equal prefix length the route added first wins.
 
+const std = @import("std");
 const krn = @import("../../main.zig");
 const socket = @import("../socket.zig");
+const uif = @import("../if.zig");
 
 pub const RTF_UP        : u16 = 0x0001;
 pub const RTF_GATEWAY   : u16 = 0x0002;
@@ -189,4 +191,67 @@ pub fn del(
         return true;
     }
     return false;
+}
+
+fn toInAddr(sa: *const socket.sockaddr) !u32 {
+    if (sa.sa_family != socket.AF_INET)
+        return krn.errors.PosixError.EAFNOSUPPORT;
+    const sin: *align(1) const socket.sockaddr_in = @ptrCast(sa);
+    return sin.addr;
+}
+
+// https://stackoverflow.com/questions/17401067/c-code-for-valid-netmask
+fn validMask(mask: u32) bool {
+    const host = ~std.mem.bigToNative(u32, mask);
+    if (host == 0xFFFF_FFFF)
+        return true;
+    return host & (host + 1) == 0;
+}
+
+fn devFromUser(name: ?[*:0]const u8) !?*krn.net.dev.NetDevice {
+    const ptr = name orelse
+        return null;
+    var buf: [uif.IFNAMSIZ]u8 = @splat(0);
+    var len: usize = 0;
+    while (ptr[len] != 0) : (len += 1) {
+        if (len == uif.IFNAMSIZ - 1)
+            return krn.errors.PosixError.EINVAL;
+        buf[len] = ptr[len];
+    }
+    return krn.net.dev.getByName(buf[0..len]) orelse
+        krn.errors.PosixError.ENODEV;
+}
+
+pub fn ioctl(op: u32, data: usize) !u32 {
+    if (data == 0)
+        return krn.errors.PosixError.EFAULT;
+    if (krn.task.current().uid != 0)
+        return krn.errors.PosixError.EPERM;
+
+    const rt: *const RtEntry = @ptrFromInt(data);
+    const dst = try toInAddr(&rt.dst);
+    const mask: u32 = if (rt.flags & RTF_HOST != 0)
+        0xFFFF_FFFF
+    else if (rt.genmask.sa_family == 0)
+        0
+    else
+        try toInAddr(&rt.genmask);
+    if (!validMask(mask) or dst & ~mask != 0)
+        return krn.errors.PosixError.EINVAL;
+
+    var gateway: ?u32 = null;
+    if (rt.flags & RTF_GATEWAY != 0) {
+        gateway = try toInAddr(&rt.gateway);
+        if (gateway.? == 0)
+            return krn.errors.PosixError.EINVAL;
+    }
+    const dev = try devFromUser(rt.dev);
+
+    switch (op) {
+        uif.SIOCADDRT => try add(dev, dst, mask, gateway orelse 0),
+        uif.SIOCDELRT => if (!del(dev, dst, mask, gateway))
+            return krn.errors.PosixError.ESRCH,
+        else => return krn.errors.PosixError.EINVAL,
+    }
+    return 0;
 }
