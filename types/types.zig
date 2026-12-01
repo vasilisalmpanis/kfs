@@ -1326,6 +1326,7 @@ pub const kernel = struct {
                     list : kernel.list.ListHead,
                     dst : u32,
                     mask : u32,
+                    gateway : u32,
                     flags : u16,
                     dev : *kernel.net.dev.NetDevice,
                 };

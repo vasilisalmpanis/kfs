@@ -44,7 +44,7 @@ fn subnet(ifa: *const IPv4Dev) u32 {
 
 fn addRoute(net_dev: *kernel.net.dev.NetDevice, ifa: *const IPv4Dev) !void {
     // Another address on the same subnet may have added it already
-    kernel.net.ipv4.route.add(net_dev, subnet(ifa), ifa.mask) catch |err| {
+    kernel.net.ipv4.route.add(net_dev, subnet(ifa), ifa.mask, 0) catch |err| {
         if (err != kernel.errors.PosixError.EEXIST)
             return err;
     };
@@ -60,7 +60,7 @@ fn delRoute(net_dev: *kernel.net.dev.NetDevice, ifa: *const IPv4Dev) void {
                 return;
         }
     }
-    _ = kernel.net.ipv4.route.del(net_dev, subnet(ifa), ifa.mask);
+    _ = kernel.net.ipv4.route.del(net_dev, subnet(ifa), ifa.mask, 0);
 }
 
 fn setAddr(
