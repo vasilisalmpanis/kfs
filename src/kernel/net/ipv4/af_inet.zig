@@ -209,6 +209,8 @@ fn inet_ioctl(
     _ = socket;
     switch (op) {
         uif.SIOCGIFDSTADDR => return krn.errors.PosixError.EADDRNOTAVAIL,
+        uif.SIOCADDRT,
+        uif.SIOCDELRT => return routing.ioctl(op, data),
         else => {},
     }
     if (devinet.isDevinetIoctl(op))
