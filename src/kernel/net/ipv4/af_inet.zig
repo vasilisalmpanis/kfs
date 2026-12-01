@@ -110,7 +110,6 @@ pub const IPv4Socket = struct {
         const pkt = new_pkt.?;
         defer pkt.release();
 
-        msg.namelen = 0;
         var ret_size: usize = 0;
 
         const ip_start: usize = krn.net.ETH_HEADER_LEN;
@@ -126,6 +125,17 @@ pub const IPv4Socket = struct {
             return krn.errors.PosixError.EINVAL;
 
         const packet_data = pkt.data[ip_start..][0..ip_len];
+
+        if (msg.name) |name| {
+            const sin = krn.socket.sockaddr_in{ .port = 0, .addr = ip_h.saddr };
+            const len = @min(msg.namelen, @sizeOf(krn.socket.sockaddr_in));
+            const src: [*]const u8 = @ptrCast(&sin);
+            const dst: [*]u8 = @ptrCast(name);
+            @memcpy(dst[0..len], src[0..len]);
+            msg.namelen = @sizeOf(krn.socket.sockaddr_in);
+        } else {
+            msg.namelen = 0;
+        }
 
         for (iovecs) |iov| {
             if (ret_size == packet_data.len)
