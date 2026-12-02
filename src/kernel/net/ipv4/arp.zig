@@ -57,23 +57,30 @@ fn sendRequest(
     try dev.ops.xmit(netbuf);
 }
 
-/// Sends the IP packet at netbuf.pos to target. If target is not
-/// resolved yet an ARP request is sent and PACKET_DROP is
-/// returned. The packet is not queued, this is TODO
-pub fn output(netbuf: *krn.net.Netbuf, target: [4]u8) !void {
-    const dev = netbuf.dev;
-    const dest_mac = lookup(dev, target) orelse {
-        const ip_h = netbuf.getPtr(krn.net.ipv4.ip.IpHeader);
-        try sendRequest(dev, @bitCast(ip_h.saddr), target);
-        return krn.errors.PosixError.PACKET_DROP;
-    };
-
+fn setEthernetHeader(netbuf: *krn.net.Netbuf, neigh: *Neighbor) !void {
     try netbuf.push(krn.net.ETH_HEADER_LEN);
     const eth_h = netbuf.getPtr(krn.net.EthernetHeader);
-    eth_h.dest_mac = dest_mac;
-    eth_h.src_mac = dev.dev_addr;
+    eth_h.dest_mac = neigh.mac_addr;
+    eth_h.src_mac = netbuf.dev.dev_addr;
     eth_h.eth_type = std.mem.nativeToBig(u16, krn.net.ETH_P_IP);
+}
+
+/// Sends the IP packet at netbuf.pos to target. If target is not
+/// resolved yet an ARP request is sent and the packet is queued
+/// on the neighbor to be sent when the reply arrives.
+pub fn output(netbuf: *krn.net.Netbuf, target: [4]u8) !bool {
+    const dev = netbuf.dev;
+    const neigh = lookup(dev, target) orelse {
+        const new_neigh = try put(netbuf.dev, target, @splat(0), .NEW);
+        const ip_h = netbuf.getPtr(krn.net.ipv4.ip.IpHeader);
+        new_neigh.enqueue(netbuf);
+        try sendRequest(dev, @bitCast(ip_h.saddr), target);
+        new_neigh.state = .PENDING;
+        return false;
+    };
+    try setEthernetHeader(netbuf, neigh);
     try dev.ops.xmit(netbuf);
+    return true;
 }
 
 pub fn reply(
@@ -138,7 +145,7 @@ pub fn arpReceive(netbuf: *krn.net.Netbuf) !bool {
         return false;
 
     if (!update(netbuf.dev, source_ip, source_ha))
-        try put(netbuf.dev, source_ip, source_ha);
+        _ = try put(netbuf.dev, source_ip, source_ha, .VALID);
 
     return switch (
         std.mem.bigToNative(u16, arp_pkt.oper)
@@ -151,15 +158,62 @@ pub fn arpReceive(netbuf: *krn.net.Netbuf) !bool {
 
 var lock = krn.Spinlock.init();
 
+const NeighState = enum(u8) {
+    NEW,
+    VALID,
+    PENDING,
+};
+
+pub const Neighbor = struct {
+    state: NeighState = .NEW,
+    mac_addr: [6]u8 = @splat(0),
+    queue: ?*krn.net.Netbuf = null,
+    lock:  krn.Mutex = krn.Mutex.init(),
+
+    pub fn enqueue(self: *Neighbor, packet: *krn.net.Netbuf) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+
+        if (self.queue) |head| {
+            head.lst.addTail(&packet.lst);
+        } else {
+            self.queue = packet;
+        }
+    }
+
+    pub fn dequeue(self: *Neighbor) ?*krn.net.Netbuf {
+        self.lock.lock();
+        defer self.lock.unlock();
+
+        if (self.queue) |head| {
+            if (head.lst.isEmpty()) {
+                self.queue = null;
+            } else {
+                self.queue = head.lst.next.?.entry(
+                    krn.net.Netbuf,
+                    comptime "lst"
+                );
+            }
+            head.lst.del();
+            return head;
+        }
+        return null;
+    }
+};
+
 const HashKey = struct {
     intf: *krn.net.dev.NetDevice,
     target_ip: [4]u8,
 };
-var arp_table: std.AutoHashMap(HashKey, [6]u8) = undefined;
+var arp_table: std.AutoHashMap(HashKey, *Neighbor) = undefined;
 
-pub fn lookup(dev: *krn.net.dev.NetDevice, ip: [4]u8) ?[6]u8 {
+pub fn lookup(dev: *krn.net.dev.NetDevice, ip: [4]u8) ?*Neighbor {
     lock.lock();
     defer lock.unlock();
+    return lookupLocked(dev, ip);
+}
+
+fn lookupLocked(dev: *krn.net.dev.NetDevice, ip: [4]u8) ?*Neighbor {
     const key = HashKey{
         .intf = dev,
         .target_ip = ip,
@@ -173,29 +227,60 @@ pub fn update(
     mac: [6]u8
 ) bool {
     lock.lock();
-    defer lock.unlock();
     const key = HashKey{
         .intf = dev,
         .target_ip = ip,
     };
-    const entry = arp_table.getPtr(key) orelse
+    const neigh = arp_table.get(key) orelse {
+        lock.unlock();
         return false;
-    entry.* = mac;
+    };
+    neigh.mac_addr = mac;
+    neigh.state = .VALID;
+    lock.unlock();
+    while (neigh.dequeue()) |netbuf| {
+        setEthernetHeader(netbuf, neigh) catch {
+            netbuf.release();
+            continue;
+        };
+        netbuf.dev.ops.xmit(netbuf) catch {};
+        netbuf.release();
+    }
     return true;
 }
 
 pub fn put(
     dev: *krn.net.dev.NetDevice,
     ip: [4]u8,
-    mac: [6]u8
-) !void {
+    mac: [6]u8,
+    state: NeighState,
+) !*Neighbor {
     lock.lock();
     defer lock.unlock();
+
+    if (lookupLocked(dev, ip)) |neigh| {
+        neigh.mac_addr = mac;
+        neigh.state = state;
+        return neigh;
+    }
+
+    const neigh: *Neighbor = krn.mm.kmalloc(Neighbor) orelse return
+        krn.errors.PosixError.ENOMEM;
+    errdefer krn.mm.kfree(neigh);
+
+    neigh.* = Neighbor{};
+    neigh.mac_addr = mac;
+    neigh.state = state;
+    neigh.queue = null;
+
     const key = HashKey{
         .intf = dev,
         .target_ip = ip,
     };
-    try arp_table.put(key, mac);
+    arp_table.put(key, neigh) catch {
+        return krn.errors.PosixError.ENOMEM;
+    };
+    return neigh;
 }
 
 pub fn remove(dev: *krn.net.dev.NetDevice, ip: [4]u8) bool {
@@ -205,11 +290,33 @@ pub fn remove(dev: *krn.net.dev.NetDevice, ip: [4]u8) bool {
         .intf = dev,
         .target_ip = ip,
     };
-    return arp_table.remove(key);
+    const KV = arp_table.fetchRemove(key) orelse false;
+    const neigh = KV.value;
+
+    neigh.lock.lock();
+    if (neigh.queue) |_head| {
+        var head = &_head.lst;
+        while (!head.isEmpty()) {
+            const netbuf = head.entry(
+                krn.net.Netbuf,
+                "lst"
+            );
+            head = netbuf.lst.next.?;
+            netbuf.lst.del();
+            netbuf.release();
+        }
+        const netbuf = head.entry(
+            krn.net.Netbuf,
+            "lst"
+        );
+        netbuf.release();
+    }
+    neigh.lock.unlock();
+    krn.mm.kfree(neigh);
 }
 
 pub fn init() void {
-    arp_table = std.AutoHashMap(HashKey, [6]u8).init(
+    arp_table = std.AutoHashMap(HashKey, *Neighbor).init(
         krn.mm.kernel_allocator.allocator()
     );
 }
