@@ -48,7 +48,7 @@ pub const IPv4Socket = struct {
         const packet_size = krn.net.ETH_HEADER_LEN + ip_len;
         const netbuf = krn.net.Netbuf.new(next_hop.intf, packet_size) orelse
             return krn.errors.PosixError.ENOMEM;
-        defer netbuf.release();
+        errdefer netbuf.release();
 
         // Write ICMP packet content
         try netbuf.pull(packet_size - payload_len);
@@ -71,9 +71,11 @@ pub const IPv4Socket = struct {
         // No queueing for now, if the neighbor is not known drop
         // packet, next ping will find neighbor (they responded)
         // and icmp can go out.
-        arp.output(netbuf, @bitCast(next_hop.daddr)) catch {
+        const sent = arp.output(netbuf, @bitCast(next_hop.daddr)) catch {
             return krn.errors.PosixError.EHOSTUNREACH;
         };
+        if (sent)
+            netbuf.release();
         return payload_len;
     }
 
