@@ -44,6 +44,8 @@ pub const IPv4Socket = struct {
             return krn.errors.PosixError.EAFNOSUPPORT;
         const next_hop = routing.lookup(daddr_in.addr) orelse
             return krn.errors.PosixError.EHOSTUNREACH;
+        const saddr = devinet.selectAddr(next_hop.intf, next_hop.daddr) orelse
+            return krn.errors.PosixError.EADDRNOTAVAIL;
         const ip_len = krn.net.ipv4.IP_HEADER_LEN + payload_len;
         const packet_size = krn.net.ETH_HEADER_LEN + ip_len;
         const netbuf = krn.net.Netbuf.new(next_hop.intf, packet_size) orelse
@@ -64,7 +66,7 @@ pub const IPv4Socket = struct {
         ipheader.tos = 0;
         ipheader.tot_len = std.mem.nativeToBig(u16, @intCast(ip_len));
         ipheader.id = 0;
-        ipheader.saddr = @bitCast([4]u8{ 10, 0, 2, 15 });
+        ipheader.saddr = @bitCast(saddr);
         ipheader.daddr = daddr_in.addr;
         ipheader.check = std.mem.nativeToBig(u16, ipheader.csum());
 
