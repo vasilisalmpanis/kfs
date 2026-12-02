@@ -151,13 +151,21 @@ pub fn add(
     }
 }
 
-pub fn lookup(daddr: u32) ?*krn.net.dev.NetDevice {
+pub const Hop = struct {
+    intf: *krn.net.dev.NetDevice,
+    daddr: u32,
+};
+
+pub fn lookup(daddr: u32) ?Hop {
     routes_lock.lock();
     defer routes_lock.unlock();
 
     const rt = bestMatch(daddr, null, false) orelse
         return null;
-    return rt.dev;
+    return Hop{
+        .intf = rt.dev,
+        .daddr = if (rt.flags & RTF_GATEWAY != 0) rt.gateway else daddr,
+    };
 }
 
 pub fn del(
