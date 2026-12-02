@@ -42,11 +42,11 @@ pub const IPv4Socket = struct {
         const daddr_in: *krn.socket.sockaddr_in = @ptrCast(@alignCast(name));
         if (daddr_in.family != krn.socket.AF_INET)
             return krn.errors.PosixError.EAFNOSUPPORT;
-        const out_if = routing.lookup(daddr_in.addr) orelse
+        const next_hop = routing.lookup(daddr_in.addr) orelse
             return krn.errors.PosixError.EHOSTUNREACH;
         const ip_len = krn.net.ipv4.IP_HEADER_LEN + payload_len;
         const packet_size = krn.net.ETH_HEADER_LEN + ip_len;
-        const netbuf = krn.net.Netbuf.new(out_if, packet_size) orelse
+        const netbuf = krn.net.Netbuf.new(next_hop.intf, packet_size) orelse
             return krn.errors.PosixError.ENOMEM;
         defer netbuf.release();
 
@@ -71,7 +71,7 @@ pub const IPv4Socket = struct {
         // No queueing for now, if the neighbor is not known drop
         // packet, next ping will find neighbor (they responded)
         // and icmp can go out.
-        arp.output(netbuf, @bitCast(daddr_in.addr)) catch {
+        arp.output(netbuf, @bitCast(next_hop.daddr)) catch {
             return krn.errors.PosixError.EHOSTUNREACH;
         };
         return payload_len;

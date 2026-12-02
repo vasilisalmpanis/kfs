@@ -1331,6 +1331,11 @@ pub const kernel = struct {
                     dev : *kernel.net.dev.NetDevice,
                 };
 
+                pub const Hop = struct {
+                    intf : *kernel.net.dev.NetDevice,
+                    daddr : u32,
+                };
+
             };
 
         };
