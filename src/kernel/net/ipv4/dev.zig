@@ -42,6 +42,20 @@ fn subnet(ifa: *const IPv4Dev) u32 {
     return @as(u32, @bitCast(ifa.ip)) & ifa.mask;
 }
 
+pub fn selectAddr(net_dev: *kernel.net.dev.NetDevice, dst: u32) ?[4]u8 {
+    net_dev.lock.lock();
+    defer net_dev.lock.unlock();
+
+    const head = net_dev.ip_list orelse return null;
+    var it = head.list.iterator();
+    while (it.next()) |node| {
+        const ifa = node.curr.entry(IPv4Dev, "list");
+        if (subnet(ifa) == (dst & ifa.mask))
+            return ifa.ip;
+    }
+    return head.ip;
+}
+
 fn addRoute(net_dev: *kernel.net.dev.NetDevice, ifa: *const IPv4Dev) !void {
     // Another address on the same subnet may have added it already
     kernel.net.ipv4.route.add(net_dev, subnet(ifa), ifa.mask, 0) catch |err| {
