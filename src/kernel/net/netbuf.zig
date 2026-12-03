@@ -110,6 +110,17 @@ pub const Netbuf = struct {
         return @ptrCast(@alignCast(self.data.ptr));
     }
 
+    pub fn getIpHeader(self: *Netbuf) !*align(1) krn.net.ipv4.ip.IpHeader {
+        if (
+            self.data.len < 
+            @sizeOf(krn.net.EthernetHeader) + @sizeOf(krn.net.ipv4.ip.IpHeader)
+        ) {
+            return krn.errors.PosixError.EINVAL;
+        }
+        const addr: u32 = @intFromPtr(self.data.ptr);
+        return @ptrFromInt(addr +  @sizeOf(krn.net.EthernetHeader));
+    }
+
     pub fn clone(self: *Netbuf) ?*Netbuf {
         const new_pkt = Netbuf.new(
             self.dev,

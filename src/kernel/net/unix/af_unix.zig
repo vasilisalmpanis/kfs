@@ -496,6 +496,7 @@ const unix_protocol_ops = kernel.socket.ProtocolOps{
     .poll           = UnixSocket.poll,
     .socketpair     = UnixSocket.socketpair,
     .release        = UnixSocket.release,
+    .setopt         = undefined,
 };
 
 pub const IPv4Socket = struct {
