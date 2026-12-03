@@ -78,6 +78,10 @@ pub fn output(netbuf: *krn.net.Netbuf, target: [4]u8) !bool {
         new_neigh.state = .PENDING;
         return false;
     };
+    if (neigh.state != .VALID) {
+        neigh.enqueue(netbuf);
+        return false;
+    }
     try setEthernetHeader(netbuf, neigh);
     try dev.ops.xmit(netbuf);
     return true;

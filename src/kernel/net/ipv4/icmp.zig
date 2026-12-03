@@ -97,14 +97,7 @@ pub fn receive(pkt: *krn.net.Netbuf, header: *ip.IpHeader) !bool {
         @alignCast(&pkt.data[icmp_start])
     );
     return switch (icmp_h.message_type) {
-        ICMP_ECHOREPLY => icmp_h.handleReply(icmp_len, pkt),
         ICMP_ECHO => icmp_h.makeReply(icmp_len),
-        else => {
-            krn.logger.WARN(
-                "Got unknown ICMP packet type {any}",
-                .{icmp_h}
-            );
-            @panic("unknown ICMP packet");
-        },
+        else => icmp_h.handleReply(icmp_len, pkt),
     };
 }
