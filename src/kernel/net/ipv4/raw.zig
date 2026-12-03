@@ -48,6 +48,12 @@ pub fn map(
 pub fn raw_input(socket: *krn.socket.Socket, _pkt: ?*krn.net.Netbuf) !void {
     const pkt = _pkt orelse
         return ;
+    const ip_sock: *krn.net.ipv4.af_inet.IPv4Socket = @fieldParentPtr("sock", socket);
+    const iphdr = try pkt.getIpHeader();
+    if (ip_sock.remote_addr != 0 and ip_sock.remote_addr != iphdr.saddr)
+        return;
+    if (ip_sock.local_addr != 0 and ip_sock.local_addr != iphdr.daddr)
+        return ;
     const new_pkt = pkt.clone() orelse
         return krn.errors.PosixError.ENOMEM;
     socket.enqueue(new_pkt);

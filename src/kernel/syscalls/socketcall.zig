@@ -240,25 +240,22 @@ pub fn getsockopt(
     return 0;
 }
 
-const SOL_SOCKET: i32 = 1;
-
 pub fn setsockopt(
     sockfd: i32,
-    level: i32,
+    level: u32,
     optname: i32,
     optval: ?*anyopaque,
     optlen: i32,
 ) !u32 {
-    _ = optname;
-    _ = optlen;
-    _ = optval orelse
-        return errors.EFAULT;
     const sock = try krn.socket.sockfdLookup(sockfd);
     defer sock.file.ref.put();
 
     krn.logger.INFO("setsockopt\n",.{});
-    if (level != SOL_SOCKET)
-        return errors.EOPNOTSUPP;
+    if (level == krn.socket.SOL_SOCKET) {
+        // TODO: implement SOL_SOCKET setopt
+    } else {
+        try sock.ops.setopt(sock, level, optname, optval, optlen);
+    }
     return 0;
 }
 

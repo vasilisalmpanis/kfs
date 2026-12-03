@@ -36,6 +36,26 @@ pub const IPPROTO_RAW       : u16 = 255;    // Raw IP packets
 pub const IPPROTO_SMC       : u16 = 256;    // Shared Memory Communications
 pub const IPPROTO_MPTCP     : u16 = 262;    // Multipath TCP connection
 
+pub const IP_TOS            : u32 = 1;
+pub const IP_TTL            : u32 = 2;
+pub const IP_HDRINCL        : u32 = 3;
+pub const IP_OPTIONS        : u32 = 4;
+pub const IP_ROUTER_ALERT   : u32 = 5;
+pub const IP_RECVOPTS       : u32 = 6;
+pub const IP_RETOPTS        : u32 = 7;
+pub const IP_PKTINFO        : u32 = 8;
+pub const IP_PKTOPTIONS     : u32 = 9;
+pub const IP_MTU_DISCOVER   : u32 = 10;
+pub const IP_RECVERR        : u32 = 11;
+pub const IP_RECVTTL        : u32 = 12;
+pub const IP_RECVTOS        : u32 = 13;
+pub const IP_MTU            : u32 = 14;
+pub const IP_FREEBIND       : u32 = 15;
+pub const IP_IPSEC_POLICY   : u32 = 16;
+pub const IP_XFRM_POLICY    : u32 = 17;
+pub const IP_PASSSEC        : u32 = 18;
+pub const IP_TRANSPARENT    : u32 = 19;
+
 pub const IP_HEADER_LEN: usize = @sizeOf(ip.IpHeader);
 
 pub fn init() void {

@@ -76,6 +76,16 @@ pub const AF_MCTP       :u32 = 45; // Management component
                                    // transport protocol
 pub const AF_MAX        :u32 = 46; // For now..
 
+pub const SOL_IP        : u32 = 0;
+pub const SOL_SOCKET    : u32 = 1;
+pub const SOL_TCP       : u32 = 6;
+pub const SOL_UDP       : u32 = 17;
+pub const SOL_IPV6      : u32 = 41;
+pub const SOL_ICMPV6    : u32 = 58;
+pub const SOL_SCTP      : u32 = 132;
+pub const SOL_UDPLITE   : u32 = 136;
+pub const SOL_RAW       : u32 = 255;
+
 
 pub const ProtocolFamily = struct {
     create: * const fn (socket_type: u16, protocol: u8) anyerror!*Socket
@@ -130,6 +140,7 @@ pub const ProtocolOps = struct {
     poll:       *const fn(*Socket, pollfd: *krn.poll.PollFd, poll_table: ?*krn.poll.PollTable) anyerror!usize,
     socketpair: *const fn(*Socket, *Socket) anyerror!void,
     release:    *const fn(*Socket) anyerror!void,
+    setopt:     *const fn(*Socket, level: u32, optname: i32, optval: ?*anyopaque, optlen: i32) anyerror!void,
 };
 
 pub const Socket = struct {
@@ -289,10 +300,6 @@ pub fn do_bind(fd: i32, _addr_ptr: ?*anyopaque, addr_len: u32) !u32 {
     const sock = try sockfdLookup(fd);
     defer sock.file.ref.put();
 
-    const generic_sockaddr: *sockaddr = @ptrCast(@alignCast(addr_ptr));
-    if (generic_sockaddr.sa_family != AF_UNIX and generic_sockaddr.sa_family != AF_LOCAL) {
-        return krn.errors.PosixError.EAFNOSUPPORT;
-    }
     try sock.ops.bind(sock, addr_ptr, addr_len);
     return 0;
 }

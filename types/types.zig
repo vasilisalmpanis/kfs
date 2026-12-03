@@ -1253,6 +1253,7 @@ pub const kernel = struct {
             poll : *const fn(*kernel.socket.Socket, *kernel.poll.PollFd, ?*kernel.poll.PollTable) anyerror!u32,
             socketpair : *const fn(*kernel.socket.Socket, *kernel.socket.Socket) anyerror!void,
             release : *const fn(*kernel.socket.Socket) anyerror!void,
+            setopt : *const fn(*kernel.socket.Socket, u32, i32, ?*anyopaque, i32) anyerror!void,
         };
 
         pub const Socket = struct {
@@ -1282,6 +1283,9 @@ pub const kernel = struct {
 
                 pub const IPv4Socket = struct {
                     sock : kernel.socket.Socket,
+                    ttl : u8= 64,
+                    local_addr : u32= 0,
+                    remote_addr : u32= 0,
                 };
 
             };
