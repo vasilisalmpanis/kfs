@@ -99,7 +99,7 @@ fn sendmsg(
         return krn.errors.PosixError.EAFNOSUPPORT;
     const next_hop = routing.lookup(daddr_in.addr) orelse
         return krn.errors.PosixError.EHOSTUNREACH;
-    const saddr = devinet.selectAddr(next_hop.intf, next_hop.daddr) orelse
+    const saddr = devinet.selectAddr(next_hop.dev, next_hop.daddr) orelse
         return krn.errors.PosixError.EADDRNOTAVAIL;
     const ip_len = krn.net.ipv4.IP_HEADER_LEN + payload_len;
     const packet_size = krn.net.ETH_HEADER_LEN + ip_len;
