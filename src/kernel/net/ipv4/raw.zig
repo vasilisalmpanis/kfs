@@ -125,9 +125,6 @@ fn sendmsg(
     ipheader.daddr = if (self.remote_addr != 0) self.remote_addr else daddr_in.addr;
     ipheader.check = std.mem.nativeToBig(u16, ipheader.csum());
 
-    // No queueing for now, if the neighbor is not known drop
-    // packet, next ping will find neighbor (they responded)
-    // and icmp can go out.
     const sent = arp.output(netbuf, @bitCast(next_hop.daddr)) catch {
         return krn.errors.PosixError.EHOSTUNREACH;
     };

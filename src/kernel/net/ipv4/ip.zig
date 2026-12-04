@@ -91,9 +91,10 @@ pub fn receive(pkt: *krn.net.Netbuf) !bool {
         return false;
     const source: [4]u8 = @bitCast(ip_h.saddr);
 
+    const from_lo: bool = pkt.dev.flags & krn.net.intf.IFF_LOOPBACK != 0;
     if (
         source[0] == 0
-        or source[0] == 127
+        or (source[0] == 127 and !from_lo)
         or source[0] >= 224
         or std.mem.eql(u8, &source, &our_ip.broadcast)
     ) {
