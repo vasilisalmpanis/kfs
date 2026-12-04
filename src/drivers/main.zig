@@ -70,6 +70,7 @@ pub fn init() void {
     platform.mouse.init();
 
     pci.ide.init();
+    pci.localhost.init();
     pci.e1000.init();
     storage.ata.init();
 }

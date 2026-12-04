@@ -77,7 +77,7 @@ fn delRoute(net_dev: *kernel.net.dev.NetDevice, ifa: *const IPv4Dev) void {
     _ = kernel.net.ipv4.route.del(net_dev, subnet(ifa), ifa.mask, 0);
 }
 
-fn setAddr(
+pub fn setAddr(
     net_dev: *kernel.net.dev.NetDevice,
     ifa: ?*IPv4Dev,
     label: []const u8,

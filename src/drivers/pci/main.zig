@@ -7,3 +7,4 @@ pub const PCIDriver = driver.PCIDriver;
 
 pub const ide = @import("./ide.zig");
 pub const e1000 = @import("../net/e1000.zig");
+pub const localhost = @import("../net/localhost.zig");

@@ -155,7 +155,6 @@ pub fn register(dev: *NetDevice) !void {
 }
 
 pub fn unregister(dev: *NetDevice) void {
-    dev.close();
     dev_mutex.lock();
     defer dev_mutex.unlock();
     if (dev_list == dev) {
