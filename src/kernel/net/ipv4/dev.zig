@@ -1,6 +1,7 @@
 const kernel = @import("../../main.zig");
 const std = @import("std");
 const uif = @import("../if.zig");
+const route = kernel.net.ipv4.route;
 
 pub const IPv4Dev = struct {
     list:       kernel.list.ListHead,
@@ -56,16 +57,36 @@ pub fn selectAddr(net_dev: *kernel.net.dev.NetDevice, dst: u32) ?[4]u8 {
     return head.ip;
 }
 
-fn addRoute(net_dev: *kernel.net.dev.NetDevice, ifa: *const IPv4Dev) !void {
-    // Another address on the same subnet may have added it already
-    kernel.net.ipv4.route.add(net_dev, subnet(ifa), ifa.mask, 0) catch |err| {
-        if (err != kernel.errors.PosixError.EEXIST)
-            return err;
-    };
+/// Adds the routes owned by an address, e.g. 10.0.2.15/24 on eth0:
+///   local 10.0.2.15/32  dev eth0   deliver to this host
+///         10.0.2.0/24   dev eth0   prefix route, skipped for a /32 address
+/// On a loopback device the prefix route is local too, so the whole
+/// 127.0.0.0/8 is accepted.
+/// For eth0 based on device flags the route only gets RTF_UP and not RTF_LOCAL.
+/// packets for ip addresses on routes that are not local are dropped on receive.
+fn addIfaRoutes(net_dev: *kernel.net.dev.NetDevice, ifa: *const IPv4Dev) !void {
+    if (ifa.mask != 0xFFFF_FFFF) {
+        const flags: u32 = if (net_dev.flags & uif.IFF_LOOPBACK != 0)
+            route.RTF_LOCAL
+        else
+            0;
+        // Another address on the same subnet may have added it already
+        route.add(net_dev, subnet(ifa), ifa.mask, 0, flags) catch |err| {
+            if (err != kernel.errors.PosixError.EEXIST)
+                return err;
+        };
+    }
+    errdefer delIfaRoutes(net_dev, ifa);
+    try route.add(net_dev, @bitCast(ifa.ip), 0xFFFF_FFFF, 0, route.RTF_LOCAL);
 }
 
-// Expects ifa to be already removed from net_dev.ip_list
-fn delRoute(net_dev: *kernel.net.dev.NetDevice, ifa: *const IPv4Dev) void {
+/// Removes the routes added by addIfaRoutes. The prefix route stays
+/// while another address on the same subnet still uses it.
+/// Expects ifa to be already removed from net_dev.ip_list
+fn delIfaRoutes(net_dev: *kernel.net.dev.NetDevice, ifa: *const IPv4Dev) void {
+    _ = route.del(net_dev, @bitCast(ifa.ip), 0xFFFF_FFFF, 0);
+    if (ifa.mask == 0xFFFF_FFFF)
+        return;
     if (net_dev.ip_list) |head| {
         var it = head.list.iterator();
         while (it.next()) |node| {
@@ -74,7 +95,7 @@ fn delRoute(net_dev: *kernel.net.dev.NetDevice, ifa: *const IPv4Dev) void {
                 return;
         }
     }
-    _ = kernel.net.ipv4.route.del(net_dev, subnet(ifa), ifa.mask, 0);
+    _ = route.del(net_dev, subnet(ifa), ifa.mask, 0);
 }
 
 pub fn setAddr(
@@ -82,27 +103,29 @@ pub fn setAddr(
     ifa: ?*IPv4Dev,
     label: []const u8,
     ip: [4]u8,
+    mask: [4]u8,
 ) !void {
+    if (!route.validMask(@bitCast(mask)))
+        return kernel.errors.PosixError.EINVAL;
+
     const new_ifa = if (ifa) |old| blk: {
         if (std.mem.eql(u8, &old.ip, &ip))
             return;
         net_dev.delIP(old);
-        delRoute(net_dev, old);
+        delIfaRoutes(net_dev, old);
         break :blk old;
     } else IPv4Dev.new(label, ip, 0) orelse
         return kernel.errors.PosixError.ENOBUFS;
+    errdefer kernel.mm.kfree(new_ifa);
 
     new_ifa.ip = ip;
-    new_ifa.mask = DEFAULT_MASK;
+    new_ifa.mask = @bitCast(mask);
     new_ifa.broadcast = @splat(0);
     if (net_dev.flags & uif.IFF_BROADCAST != 0)
         new_ifa.broadcast = calcBroadcast(ip, new_ifa.mask);
+
+    try addIfaRoutes(net_dev, new_ifa);
     net_dev.addIP(new_ifa);
-    addRoute(net_dev, new_ifa) catch |err| {
-        net_dev.delIP(new_ifa);
-        kernel.mm.kfree(new_ifa);
-        return err;
-    };
 }
 
 fn putAddr(sin: *kernel.socket.sockaddr_in, ip: [4]u8) void {
@@ -151,7 +174,7 @@ pub fn devinetIoctl(op: u32, data: usize) !u32 {
     // its creation outside of switch to avoid duplicating
     // calls to lookupLabel in every case.
     if (op == uif.SIOCSIFADDR) {
-        try setAddr(net_dev, ifa, ifr.name(), in_addr);
+        try setAddr(net_dev, ifa, ifr.name(), in_addr, @bitCast(DEFAULT_MASK));
         return 0;
     }
     const found = ifa orelse

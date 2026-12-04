@@ -1331,13 +1331,15 @@ pub const kernel = struct {
                     dst : u32,
                     mask : u32,
                     gateway : u32,
-                    flags : u16,
+                    flags : u32,
                     dev : *kernel.net.dev.NetDevice,
                 };
 
                 pub const Hop = struct {
                     intf : *kernel.net.dev.NetDevice,
+                    dev : *kernel.net.dev.NetDevice,
                     daddr : u32,
+                    local : bool,
                 };
 
             };
