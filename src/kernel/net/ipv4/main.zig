@@ -4,6 +4,7 @@ pub const raw = @import("raw.zig");
 
 pub const ip = @import("./ip.zig");
 pub const route = @import("./route.zig");
+pub const dev = @import("./dev.zig");
 
 pub const IPPROTO_IP        : u16 = 0;		// Dummy protocol for TCP
 pub const IPPROTO_ICMP      : u16 = 1;		// Internet Control Message Protocol
