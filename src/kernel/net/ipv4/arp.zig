@@ -57,10 +57,10 @@ fn sendRequest(
     try dev.ops.xmit(netbuf);
 }
 
-fn setEthernetHeader(netbuf: *krn.net.Netbuf, neigh: *Neighbor) !void {
+fn setEthernetHeader(netbuf: *krn.net.Netbuf, mac_addr: [6]u8) !void {
     try netbuf.push(krn.net.ETH_HEADER_LEN);
     const eth_h = netbuf.getPtr(krn.net.EthernetHeader);
-    eth_h.dest_mac = neigh.mac_addr;
+    eth_h.dest_mac = mac_addr;
     eth_h.src_mac = netbuf.dev.dev_addr;
     eth_h.eth_type = std.mem.nativeToBig(u16, krn.net.ETH_P_IP);
 }
@@ -70,19 +70,23 @@ fn setEthernetHeader(netbuf: *krn.net.Netbuf, neigh: *Neighbor) !void {
 /// on the neighbor to be sent when the reply arrives.
 pub fn output(netbuf: *krn.net.Netbuf, target: [4]u8) !bool {
     const dev = netbuf.dev;
-    const neigh = lookup(dev, target) orelse {
-        const new_neigh = try put(netbuf.dev, target, @splat(0), .NEW);
-        const ip_h = netbuf.getPtr(krn.net.ipv4.ip.IpHeader);
-        new_neigh.enqueue(netbuf);
-        try sendRequest(dev, @bitCast(ip_h.saddr), target);
-        new_neigh.state = .PENDING;
-        return false;
-    };
-    if (neigh.state != .VALID) {
-        neigh.enqueue(netbuf);
-        return false;
+    var mac_addr: [6]u8 = @splat(0);
+    if (netbuf.dev.flags & (krn.net.intf.IFF_LOOPBACK | krn.net.intf.IFF_NOARP) == 0) {
+        const neigh = lookup(dev, target) orelse {
+            const new_neigh = try put(netbuf.dev, target, @splat(0), .NEW);
+            const ip_h = netbuf.getPtr(krn.net.ipv4.ip.IpHeader);
+            new_neigh.enqueue(netbuf);
+            try sendRequest(dev, @bitCast(ip_h.saddr), target);
+            new_neigh.state = .PENDING;
+            return false;
+        };
+        if (neigh.state != .VALID) {
+            neigh.enqueue(netbuf);
+            return false;
+        }
+        mac_addr = neigh.mac_addr;
     }
-    try setEthernetHeader(netbuf, neigh);
+    try setEthernetHeader(netbuf, mac_addr);
     try dev.ops.xmit(netbuf);
     return true;
 }
@@ -243,7 +247,7 @@ pub fn update(
     neigh.state = .VALID;
     lock.unlock();
     while (neigh.dequeue()) |netbuf| {
-        setEthernetHeader(netbuf, neigh) catch {
+        setEthernetHeader(netbuf, neigh.mac_addr) catch {
             netbuf.release();
             continue;
         };

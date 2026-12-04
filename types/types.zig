@@ -1342,6 +1342,10 @@ pub const kernel = struct {
 
             };
 
+            pub const dev = struct {
+
+            };
+
         };
 
         pub const unix = struct {
@@ -2577,6 +2581,9 @@ pub const drivers = struct {
                 tx_curr : u8= 0,
             };
 
+        };
+
+        pub const localhost = struct {
         };
 
     };
