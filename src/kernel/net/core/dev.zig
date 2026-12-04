@@ -138,6 +138,7 @@ pub const NetDevice = struct {
 };
 
 pub var dev_list: ?*NetDevice = null;
+pub var loopback_dev: ?*NetDevice = null;
 pub var dev_mutex = kernel.Mutex.init();
 var next_ifindex: u32 = 1;
 

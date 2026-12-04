@@ -45,6 +45,7 @@ pub fn init() void {
             null,
             "lo",
             .{127, 0, 0, 1},
+            .{255, 0, 0, 0},
         ) catch {
             kernel.net.dev.unregister(_dev);
             kernel.mm.kfree(_dev);
@@ -52,14 +53,6 @@ pub fn init() void {
             kernel.logger.WARN("Loopback ipv4 address could not be allocated\n", .{});
             return;
         };
-
-        kernel.net.ipv4.route.add(
-            _dev,
-            @bitCast([4]u8{127, 0, 0, 0}),
-            @bitCast([4]u8{255, 0, 0, 0}),
-            0
-        ) catch {
-            kernel.logger.WARN("Loopback route could not be added\n", .{});
-        };
+        kernel.net.dev.loopback_dev = _dev;
     }
 }

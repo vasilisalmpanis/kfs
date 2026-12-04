@@ -86,8 +86,9 @@ pub fn receive(pkt: *krn.net.Netbuf) !bool {
         return false;
     }
 
-    const dest: [4]u8 = @bitCast(ip_h.daddr);
-    const our_ip = pkt.dev.lookupIP(dest) orelse
+    const rt = krn.net.ipv4.route.lookup(ip_h.daddr) orelse
+        return false;
+    if (!rt.local)
         return false;
     const source: [4]u8 = @bitCast(ip_h.saddr);
 
@@ -96,7 +97,8 @@ pub fn receive(pkt: *krn.net.Netbuf) !bool {
         source[0] == 0
         or (source[0] == 127 and !from_lo)
         or source[0] >= 224
-        or std.mem.eql(u8, &source, &our_ip.broadcast)
+        // TODO: check for martians from broadcast addresses
+        // or std.mem.eql(u8, &source, &our_ip.broadcast)
     ) {
         krn.logger.INFO(
             "ip.receive(): not correct or local ip: {any}",
