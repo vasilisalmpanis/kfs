@@ -214,16 +214,11 @@ fn recvmsg(
 
 fn release(base: *krn.socket.Socket) !void {
     const self: *krn.net.ipv4.af_inet.IPv4Socket = @fieldParentPtr("sock", base);
-    switch (self.sock.socket_type) {
-        krn.socket.SOCK_RAW => krn.net.ipv4.raw.del(&self.sock),
-        else => {
-            // TODO: other types;
-        },
-    }
+    del(&self.sock);
     krn.mm.kfree(self);
 }
 
-fn setopt(
+pub fn setopt(
     base: *krn.socket.Socket,
     level: u32,
     optname: i32,
@@ -266,7 +261,7 @@ fn bind(base: *krn.socket.Socket, addr: *anyopaque, addrlen: u32) !void {
     self.local_addr = addr_in.addr;
 }
 
-fn getName(base: *krn.socket.Socket, addr: *krn.socket.sockaddr, peer: bool) !usize {
+pub fn getName(base: *krn.socket.Socket, addr: *krn.socket.sockaddr, peer: bool) !usize {
     // TODO: implement getpeername
     if (peer)
         return krn.errors.PosixError.EINVAL;
@@ -274,11 +269,11 @@ fn getName(base: *krn.socket.Socket, addr: *krn.socket.sockaddr, peer: bool) !us
     addr.sa_family = krn.socket.AF_INET;
     const addr_in: *krn.socket.sockaddr_in = @ptrCast(@alignCast(addr));
     addr_in.addr = self.local_addr;
-    addr_in.port = 0;
+    addr_in.port = std.mem.nativeToBig(u16, self.local_port);
     return @sizeOf(krn.socket.sockaddr_in);
 }
 
-fn poll(
+pub fn poll(
     base: *krn.socket.Socket,
     pollfd: *krn.poll.PollFd,
     poll_table: ?*krn.poll.PollTable
