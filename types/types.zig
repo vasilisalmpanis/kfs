@@ -1285,12 +1285,18 @@ pub const kernel = struct {
                     sock : kernel.socket.Socket,
                     ttl : u8= 64,
                     local_addr : u32= 0,
+                    local_port : u16= 0,
                     remote_addr : u32= 0,
+                    remote_port : u16= 0,
+                    connected : bool= false,
                 };
 
             };
 
             pub const raw = struct {
+            };
+
+            pub const udp = struct {
             };
 
             pub const ip = struct {
@@ -1351,6 +1357,9 @@ pub const kernel = struct {
         };
 
         pub const unix = struct {
+            pub const IPv4Socket = struct {
+                sock : kernel.socket.Socket,
+            };
 
         };
 
