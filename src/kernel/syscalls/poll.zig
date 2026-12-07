@@ -123,8 +123,8 @@ pub fn poll(user_fds: ?[*]PollFd, nfds: u32, timeout_ms: i32) !u32 {
     while (fd_count == 0) {
         for (0..nfds) |i| {
             const fd: i32 = user_fds.?[i].fd;
+            user_fds.?[i].revents = 0;
             if (fd < 0) {
-                user_fds.?[i].revents = 0;
                 continue ;
             }
             if (krn.task.current().files.fds.get(@intCast(fd))) |file| {
@@ -138,10 +138,11 @@ pub fn poll(user_fds: ?[*]PollFd, nfds: u32, timeout_ms: i32) !u32 {
                     );
                 } else {
                     user_fds.?[i].revents |= POLLNVAL;
+                    fd_count += 1;
                 }
             } else {
                 user_fds.?[i].revents |= POLLNVAL;
-                continue ;
+                fd_count += 1;
             }
         }
         pt_added = true;
