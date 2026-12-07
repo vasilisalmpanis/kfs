@@ -1301,6 +1301,12 @@ pub const kernel = struct {
             };
 
             pub const ip = struct {
+                pub const IPFlags = packed struct {
+                    MF : bool,
+                    DF : bool,
+                    reserved : bool,
+                };
+
                 pub const IpHeader = extern struct {
                     vers_ihl : u8= 0,
                     tos : u8= 0,
