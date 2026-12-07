@@ -1300,6 +1300,12 @@ pub const kernel = struct {
             };
 
             pub const ip = struct {
+                pub const IPFlags = packed struct {
+                    MF : bool,
+                    DF : bool,
+                    reserved : bool,
+                };
+
                 pub const IpHeader = extern struct {
                     vers_ihl : u8= 0,
                     tos : u8= 0,
@@ -1352,6 +1358,16 @@ pub const kernel = struct {
 
             pub const dev = struct {
 
+            };
+
+        };
+
+        pub const arp = struct {
+            pub const Neighbor = struct {
+                state : std.net.ipv4.arp.NeighState,
+                mac_addr : [6]u8,
+                queue : ?*kernel.net.netbuf.Netbuf= null,
+                lock : kernel.Mutex,
             };
 
         };

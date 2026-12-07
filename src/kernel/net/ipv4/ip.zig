@@ -5,6 +5,14 @@ const icmp = @import("icmp.zig");
 const udp = @import("udp.zig");
 
 pub const IP_DF: u16 = 0x4000; // Don't fragment
+                               //
+const DEFAULT_FRAG_TIMEOUT_SEC: i32 = 30;
+
+pub const IPFlags = packed struct(u3) {
+    MF: bool,
+    DF: bool,
+    reserved: bool,
+};
 
 pub const IpHeader = extern struct {
     vers_ihl:   u8 = 0,
@@ -18,9 +26,9 @@ pub const IpHeader = extern struct {
     saddr:      u32 = 0,
     daddr:      u32 = 0,
 
-    pub fn csum(self: *IpHeader) u16 {
+    pub fn csum(self: *align(1) IpHeader) u16 {
         var sum: u32 = 0;
-        const header_len = @as(usize, self.ihl()) * 4;
+        const header_len = self.headerLen();
         const data: [*]const u8 = @ptrCast(self);
 
         var i: usize = 0;
@@ -37,6 +45,15 @@ pub const IpHeader = extern struct {
         return @truncate(~sum);
     }
 
+    pub fn getFlags(self: *align(1) IpHeader) IPFlags {
+        const frag_off = std.mem.bigToNative(u16, self.frag_off);
+        return @bitCast(@as(u3, @truncate(frag_off >> 13)));
+    }
+
+    pub fn getFragOffset(self: *align(1) IpHeader) u16 {
+        return (std.mem.bigToNative(u16, self.frag_off) & 0x1fff) * 8;
+    }
+
     pub fn verifyCsum(self: *IpHeader) bool {
         return self.csum() == std.mem.bigToNative(u16, self.check);
     }
@@ -47,6 +64,14 @@ pub const IpHeader = extern struct {
 
     pub inline fn ihl(self: *align(1) IpHeader) u4 {
         return @truncate(self.vers_ihl & 0x0f);
+    }
+
+    pub inline fn headerLen(self: * align(1) IpHeader) usize {
+        return @as(usize, self.ihl()) * 4;
+    }
+
+    pub inline fn totalLen(self: *align(1) IpHeader) usize {
+        return std.mem.bigToNative(u16, self.tot_len);
     }
 
     pub fn makeReply(self: *IpHeader) void {
@@ -78,7 +103,7 @@ pub fn output(
     const l4_len = pkt.data.len - pkt.pos;
 
     // 2. Build the IP header
-    try pkt.push(krn.net.ipv4.IP_HEADER_LEN);
+    try pkt.push(krn.net.ipv4.IP_HEADER_LEN_IHL5);
     const ipheader = pkt.getPtr(IpHeader);
     ipheader.vers_ihl = 0x45;
     ipheader.ttl = ttl;
@@ -87,7 +112,7 @@ pub fn output(
     ipheader.tos = 0;
     ipheader.tot_len = std.mem.nativeToBig(
         u16,
-        @intCast(krn.net.ipv4.IP_HEADER_LEN + l4_len)
+        @intCast(krn.net.ipv4.IP_HEADER_LEN_IHL5 + l4_len)
     );
     ipheader.id = std.mem.nativeToBig(u16, nextId());
     ipheader.saddr = saddr;
@@ -102,6 +127,207 @@ pub fn output(
         pkt.release();
 }
 
+// Hashmap (source address + destination address + protocol + id
+const FragmentKey = struct {
+    saddr: u32,
+    daddr: u32,
+    protocol: u8,
+    id: u16,
+
+    fn init(
+        saddr: u32,
+        daddr: u32,
+        protocol: u8,
+        id: u16,
+    ) FragmentKey {
+        return FragmentKey{
+            .saddr = saddr,
+            .daddr = daddr,
+            .protocol = protocol,
+            .id = id,
+        };
+    }
+};
+
+const FragmentValue = struct {
+    fragments: ?*krn.net.Netbuf = null,
+    zero_frag: bool = false,
+    last_frag: bool = false,
+    total_len: u32 = 0,
+    timer: krn.timer.Timer = undefined,
+
+    fn new() ?*FragmentValue {
+        const value = krn.mm.kmalloc(FragmentValue) orelse
+            return null;
+        value.fragments = null;
+        value.zero_frag = false;
+        value.last_frag = false;
+        value.total_len = 0;
+        // TODO:
+        // value.timer = krn.timer.Timer.init(fragmentTimer);
+        // value.timer.setup();
+        // krn.timer.addTimespec(
+        //     &value.timer,
+        //     .{ .tv_sec = DEFAULT_FRAG_TIMEOUT_SEC, .tv_nsec = 0 },
+        // );
+        return value;
+    }
+
+    pub fn release(self: *FragmentValue) void {
+        self.fragments = null;
+        // TODO:
+        // krn.timer.del(&self.timer);
+        krn.mm.kfree(self);
+    }
+
+    fn checkPacketComplete(self: *FragmentValue) bool {
+        const _fragments = self.fragments orelse
+            @panic("Full fragment but missing list?");
+
+        var it = _fragments.lst.iterator();
+        while (it.next()) |node| {
+            const cur_pkt = node.curr.entry(krn.net.Netbuf, "lst");
+            const cur_ip_hdr = cur_pkt.getIpHeader() catch {
+                return false;
+            };
+            const cur_offset = cur_ip_hdr.getFragOffset();
+
+            if (cur_offset != self.total_len) {
+                self.total_len = 0;
+                return false;
+            }
+
+            self.total_len += (cur_ip_hdr.totalLen() - cur_ip_hdr.headerLen());
+        }
+        return true;
+    }
+
+    fn assembleFragments(self: *FragmentValue) !*krn.net.Netbuf {
+        const head = self.fragments orelse
+            return krn.errors.PosixError.EFAULT;
+        if (head.lst.isEmpty())
+            return head;
+        const ip_h = try head.getIpHeader();
+        const new_data_len = self.total_len + ip_h.headerLen();
+        const full_pkt_len = new_data_len + krn.net.ETH_HEADER_LEN;
+        const new_data = krn.mm.kmallocSlice(u8, full_pkt_len) orelse
+            return krn.errors.PosixError.ENOMEM;
+        const head_total_len = ip_h.totalLen() + krn.net.ETH_HEADER_LEN;
+        ip_h.frag_off = 0;
+        ip_h.tot_len = std.mem.nativeToBig(u16, @intCast(new_data_len));
+        @memcpy(
+            new_data[0..head_total_len],
+            head.data[0..head_total_len]
+        );
+        var off: usize = head_total_len;
+        while (!head.lst.isEmpty()) {
+            const curr = head.lst.next.?.entry(krn.net.Netbuf, "lst");
+            const curr_ip_h = try curr.getIpHeader();
+            const curr_ip_h_len = curr_ip_h.headerLen() + krn.net.ETH_HEADER_LEN;
+            const curr_ip_h_totlen = curr_ip_h.totalLen() + krn.net.ETH_HEADER_LEN;
+            const curr_data_len = curr_ip_h_totlen - curr_ip_h_len;
+            @memcpy(
+                new_data[off..off + curr_data_len],
+                curr.data[curr_ip_h_len..curr_ip_h_totlen]
+            );
+            off += curr_data_len;
+            curr.lst.del();
+            curr.release();
+        }
+        head.pos = ip_h.headerLen() + krn.net.ETH_HEADER_LEN;
+        krn.mm.kfreeSlice(head.data);
+        head.data = new_data;
+        const new_ip_h = try head.getIpHeader();
+        new_ip_h.check = std.mem.nativeToBig(u16, new_ip_h.csum());
+        return head;
+    }
+
+    // TODO: fix sorting - now broken
+    fn addFragment(
+        self: *FragmentValue,
+        pkt: *krn.net.Netbuf,
+    ) !void {
+        const new_ip_hdr = try pkt.getIpHeader();
+        const new_frag_offset = new_ip_hdr.getFragOffset();
+        const new_flags = new_ip_hdr.getFlags();
+
+        if (!new_flags.MF) {
+            self.last_frag = true;
+        }
+        if (new_frag_offset == 0) {
+            self.zero_frag = true;
+        }
+
+        if (self.fragments) |head| {
+            var cur_ip_hdr = try head.getIpHeader();
+            var cur_frag_offset = cur_ip_hdr.getFragOffset();
+            if (new_frag_offset < cur_frag_offset) {
+                head.lst.addTail(&pkt.lst);
+                self.fragments = pkt;
+            } else {
+                var it = head.lst.iterator();
+                while (it.next()) |node| {
+                    const cur_pkt = node.curr.entry(krn.net.Netbuf, "lst");
+                    cur_ip_hdr = try cur_pkt.getIpHeader();
+                    cur_frag_offset = cur_ip_hdr.getFragOffset();
+                    if (new_frag_offset < cur_frag_offset) {
+                        cur_pkt.lst.addTail(&pkt.lst);
+                        return;
+                    }
+                }
+                head.lst.addTail(&pkt.lst);
+            }
+        } else {
+            self.fragments = pkt;
+            return;
+        }
+    }
+};
+
+fn fragmentTimer(timer: *krn.timer.Timer) void {
+    _ = timer;
+}
+
+
+// packet comes (fragmented)
+// insert to list sorted way based on offset
+// iterate through fragments and check if packet complete
+// if completet remove from cache and enqueue to socket
+// if not complete rearm timer
+// if timer fires, drop the whole chain.
+pub var fragment_lock = krn.Mutex.init();
+pub var fragments: std.AutoHashMap(FragmentKey, *FragmentValue) = undefined;
+
+pub fn insertFragment(pkt: *krn.net.Netbuf) !?*krn.net.Netbuf {
+    const ip_header = try pkt.getIpHeader();
+    const proto: u8 = std.mem.bigToNative(u8, ip_header.protocol);
+    const saddr: u32 = ip_header.saddr;
+    const daddr: u32 = ip_header.daddr;
+    const id: u16 = std.mem.bigToNative(u16, ip_header.id);
+    const key = FragmentKey.init(saddr, daddr, proto, id);
+
+    fragment_lock.lock();
+    defer fragment_lock.unlock();
+
+    const value = if (fragments.get(key)) |value|
+        value
+    else FragmentValue.new() orelse
+        return krn.errors.PosixError.ENOMEM;
+
+    try value.addFragment(pkt);
+    if (value.last_frag and value.zero_frag and value.checkPacketComplete()) {
+        const full_pkt = try value.assembleFragments();
+        _ = fragments.remove(key);
+        value.release();
+        return full_pkt;
+    }
+    const res = fragments.getOrPut(key) catch
+        return krn.errors.PosixError.ENOMEM;
+    if (!res.found_existing)
+        res.value_ptr.* = value;
+    return null;
+}
+
 pub fn receive(pkt: *krn.net.Netbuf) !bool {
     if (pkt.pos > pkt.data.len or pkt.data.len - pkt.pos < @sizeOf(IpHeader))
         return krn.errors.PosixError.E2BIG;
@@ -113,7 +339,7 @@ pub fn receive(pkt: *krn.net.Netbuf) !bool {
         return false;
     }
 
-    const header_len = @as(usize, ihl) * 4;
+    const header_len = ip_h.headerLen();
     const total_len = std.mem.bigToNative(u16, ip_h.tot_len);
     if (total_len < header_len)
         return false;
@@ -123,13 +349,8 @@ pub fn receive(pkt: *krn.net.Netbuf) !bool {
         krn.logger.INFO("ip.receive(): CSUM is not valid!", .{});
         return false;
     }
-    if (
-        ip_h.ttl == 0 or
-        std.mem.bigToNative(u16, ip_h.frag_off) & 0xbfff != 0
-    ) {
-        krn.logger.INFO("ip.receive(): TODO: handle fragmentation", .{});
+    if (ip_h.ttl == 0)
         return false;
-    }
 
     const rt = krn.net.ipv4.route.lookup(ip_h.daddr) orelse
         return false;
@@ -152,9 +373,17 @@ pub fn receive(pkt: *krn.net.Netbuf) !bool {
         return false;
     }
 
-    if (switch (ip_h.protocol) {
-        in.IPPROTO_ICMP    => try icmp.receive(pkt, ip_h),
-        in.IPPROTO_UDP     => try udp.receive(pkt, ip_h),
+    const cloned_pkt = pkt.clone() orelse
+        return false;
+    const full_pkt = try insertFragment(cloned_pkt) orelse
+        return false;
+    const full_ip_h: *IpHeader = @ptrCast(@alignCast(
+        &full_pkt.data[krn.net.ETH_HEADER_LEN]
+    ));
+
+    if (switch (full_ip_h.protocol) {
+        in.IPPROTO_ICMP    => try icmp.receive(full_pkt, full_ip_h),
+        in.IPPROTO_UDP     => try udp.receive(full_pkt, full_ip_h),
         else               => blk: {
             krn.logger.INFO(
                 "ip.receive(): TODO: implement ip protocol {d}",
@@ -163,8 +392,23 @@ pub fn receive(pkt: *krn.net.Netbuf) !bool {
             break :blk false;
         }
     }) {
-        ip_h.makeReply();
-        return true;
+        full_ip_h.makeReply();
+        const eth_header = try full_pkt.getEthernetHeader();
+        eth_header.makeReply(full_pkt.dev);
+        full_pkt.dev.ops.xmit(full_pkt) catch |err| {
+            krn.logger.WARN(
+                "Failed to xmit on {s}: {t}",
+                .{
+                    std.mem.sliceTo(&full_pkt.dev.name, 0),
+                    err
+                }
+            );
+        };
+        return false;
     }
     return false;
+}
+
+pub fn init() void {
+    fragments = std.AutoHashMap(FragmentKey, *FragmentValue).init(krn.mm.kernel_allocator.allocator());
 }
