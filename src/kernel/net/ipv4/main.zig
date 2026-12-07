@@ -58,9 +58,10 @@ pub const IP_XFRM_POLICY    : u32 = 17;
 pub const IP_PASSSEC        : u32 = 18;
 pub const IP_TRANSPARENT    : u32 = 19;
 
-pub const IP_HEADER_LEN: usize = @sizeOf(ip.IpHeader);
+pub const IP_HEADER_LEN_IHL5: usize = @sizeOf(ip.IpHeader);
 
 pub fn init() void {
     kernel.socket.net_families[kernel.socket.AF_INET] = &af_inet.inet_family;
+    ip.init();
     udp.init();
 }

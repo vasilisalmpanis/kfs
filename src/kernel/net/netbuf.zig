@@ -28,6 +28,7 @@ pub fn dequeue() ?*Netbuf {
             lst = head.lst.next.?.entry(Netbuf, comptime "lst");
         }
         head.lst.del();
+        head.lst.setup();
         return head;
     }
     return null;

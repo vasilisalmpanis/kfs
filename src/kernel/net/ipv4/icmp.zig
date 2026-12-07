@@ -80,7 +80,7 @@ pub fn receive(pkt: *krn.net.Netbuf, header: *ip.IpHeader) !bool {
         return false;
 
     const total_len = std.mem.bigToNative(u16, header.tot_len);
-    const header_len = @as(usize, header.ihl()) * 4;
+    const header_len = header.headerLen();
     if (total_len < header_len)
         return false;
     const icmp_len = total_len - header_len;

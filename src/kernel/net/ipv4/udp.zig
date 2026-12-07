@@ -229,7 +229,7 @@ fn sendmsg(
     const payload = iovecs[0].base orelse
         return krn.errors.PosixError.EFAULT;
     const payload_len = iovecs[0].len;
-    if (payload_len > std.math.maxInt(u16) - krn.net.ipv4.IP_HEADER_LEN - UDP_HDR_LEN)
+    if (payload_len > std.math.maxInt(u16) - krn.net.ipv4.IP_HEADER_LEN_IHL5 - UDP_HDR_LEN)
         return krn.errors.PosixError.EMSGSIZE;
     var dst_addr: u32 = undefined;
     var dst_port: u16 = undefined;
@@ -266,7 +266,7 @@ fn sendmsg(
             return krn.errors.PosixError.EADDRNOTAVAIL,
     ));
 
-    const data_len = krn.net.ipv4.IP_HEADER_LEN + UDP_HDR_LEN + payload_len;
+    const data_len = krn.net.ipv4.IP_HEADER_LEN_IHL5 + UDP_HDR_LEN + payload_len;
     const packet_size = krn.net.ETH_HEADER_LEN + data_len;
     const netbuf = krn.net.Netbuf.new(
         next_hop.intf,

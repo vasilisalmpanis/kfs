@@ -101,7 +101,7 @@ fn sendmsg(
         return krn.errors.PosixError.EHOSTUNREACH;
     const saddr = devinet.selectAddr(next_hop.dev, next_hop.daddr) orelse
         return krn.errors.PosixError.EADDRNOTAVAIL;
-    const ip_len = krn.net.ipv4.IP_HEADER_LEN + payload_len;
+    const ip_len = krn.net.ipv4.IP_HEADER_LEN_IHL5 + payload_len;
     const packet_size = krn.net.ETH_HEADER_LEN + ip_len;
     const netbuf = krn.net.Netbuf.new(next_hop.intf, packet_size) orelse
         return krn.errors.PosixError.ENOMEM;
