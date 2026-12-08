@@ -107,29 +107,21 @@ fn sendmsg(
         return krn.errors.PosixError.ENOMEM;
     errdefer netbuf.release();
 
-    // Write ICMP packet content
+    // Write packet content
     try netbuf.pull(packet_size - payload_len);
     try netbuf.writeData(payload[0..payload_len]);
 
-    // Write the IP packet content
-    try netbuf.push(krn.net.ipv4.IP_HEADER_LEN);
-    const ipheader = netbuf.getPtr(krn.net.ipv4.ip.IpHeader);
-    ipheader.vers_ihl = 0x45;
-    ipheader.ttl = self.ttl;
-    ipheader.protocol = base.protocol;
-    ipheader.frag_off = std.mem.nativeToBig(u16, krn.net.ipv4.ip.IP_DF);
-    ipheader.tos = 0;
-    ipheader.tot_len = std.mem.nativeToBig(u16, @intCast(ip_len));
-    ipheader.id = 0;
-    ipheader.saddr = if (self.local_addr != 0) self.local_addr else @bitCast(saddr);
-    ipheader.daddr = if (self.remote_addr != 0) self.remote_addr else daddr_in.addr;
-    ipheader.check = std.mem.nativeToBig(u16, ipheader.csum());
+    // Pass the netbuf down the stack to L3
+    try krn.net.ipv4.ip.output(
+        netbuf,
+        &next_hop,
+        if (self.local_addr != 0) self.local_addr else @bitCast(saddr),
+        if (self.remote_addr != 0) self.remote_addr else daddr_in.addr,
+        base.protocol,
+        self.ttl,
+        true
+    );
 
-    const sent = arp.output(netbuf, @bitCast(next_hop.daddr)) catch {
-        return krn.errors.PosixError.EHOSTUNREACH;
-    };
-    if (sent)
-        netbuf.release();
     return payload_len;
 }
 
