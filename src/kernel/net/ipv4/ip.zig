@@ -45,7 +45,7 @@ pub const IpHeader = extern struct {
         return @truncate(self.vers_ihl >> 4);
     }
 
-    pub inline fn ihl(self: *IpHeader) u4 {
+    pub inline fn ihl(self: *align(1) IpHeader) u4 {
         return @truncate(self.vers_ihl & 0x0f);
     }
 

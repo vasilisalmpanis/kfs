@@ -76,6 +76,10 @@ pub const AF_MCTP       :u32 = 45; // Management component
                                    // transport protocol
 pub const AF_MAX        :u32 = 46; // For now..
 
+pub const MSG_PEEK      : u32 = 0x02;
+pub const MSG_TRUNC     : u32 = 0x20;
+pub const MSG_DONTWAIT  : u32 = 0x40;
+
 pub const SOL_IP        : u32 = 0;
 pub const SOL_SOCKET    : u32 = 1;
 pub const SOL_TCP       : u32 = 6;
@@ -125,6 +129,43 @@ pub const MsgHdr = extern struct {
         const iov = self.iov orelse
             return krn.errors.PosixError.EFAULT;
         return iov[0..self.iovlen];
+    }
+
+    pub fn copyToIov(self: *const MsgHdr, data: []const u8) !usize {
+        var copied: usize = 0;
+        for (try self.iovecs()) |iov| {
+            if (copied == data.len)
+                break;
+            if (iov.len == 0)
+                continue;
+            const buf = iov.base orelse
+                return if (copied > 0)
+                    copied
+                else
+                    krn.errors.PosixError.EFAULT;
+            const n = @min(iov.len, data.len - copied);
+            @memcpy(buf[0..n], data[copied..][0..n]);
+            copied += n;
+        }
+        return copied;
+    }
+
+    pub fn putName(self: *MsgHdr, addr: []const u8) void {
+        if (self.name) |name| {
+            const dst: [*]u8 = @ptrCast(name);
+            const len = @min(self.namelen, addr.len);
+            @memcpy(dst[0..len], addr[0..len]);
+            self.namelen = @intCast(addr.len);
+        } else {
+            self.namelen = 0;
+        }
+    }
+
+    pub fn recvDatagram(self: *MsgHdr, data: []const u8, flags: u32) !usize {
+        const copied = try self.copyToIov(data);
+        self.controllen = 0;
+        self.flags = if (copied < data.len) MSG_TRUNC else 0;
+        return if (flags & MSG_TRUNC != 0) data.len else copied;
     }
 };
 
@@ -179,6 +220,37 @@ pub const Socket = struct {
             self.pkt_list = pkt;
         }
         self.rw_queue.wakeUpOne();
+    }
+
+    pub fn recvPacket(self: *Socket, flags: u32) !*krn.net.Netbuf {
+        self.lock.lock();
+        while (true) {
+            if (self.pkt_list) |head| {
+                defer self.lock.unlock();
+                if (flags & MSG_PEEK != 0)
+                    return head.clone() orelse
+                        return krn.errors.PosixError.ENOMEM;
+                return self.dequeueNoLock().?;
+            }
+            if (
+                flags & MSG_DONTWAIT != 0
+                or self.file.flags & krn.fs.file.O_NONBLOCK != 0
+            ) {
+                self.lock.unlock();
+                return krn.errors.PosixError.EAGAIN;
+            }
+
+            var wq_node = krn.wq.WaitQueueNode.init(krn.task.current());
+            wq_node.setup();
+
+            self.rw_queue.addToQueue(&wq_node);
+            self.lock.unlock();
+            self.rw_queue.waitIfInQueue(&wq_node, true, 0);
+
+            if (krn.task.current().hasPendingSignal())
+                return krn.errors.PosixError.ERESTARTSYS;
+            self.lock.lock();
+        }
     }
 
     pub fn dequeue(self: *Socket) ?*krn.net.Netbuf {

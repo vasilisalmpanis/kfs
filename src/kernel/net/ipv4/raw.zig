@@ -138,42 +138,15 @@ fn recvmsg(
     msg: *krn.socket.MsgHdr,
     flags: u32
 ) !usize {
-    _ = flags;
-    const iovecs = try msg.iovecs();
-    base.lock.lock();
-
-    var new_pkt = base.dequeueNoLock();
-    while (new_pkt == null) {
-        if (base.file.flags & krn.fs.file.O_NONBLOCK != 0) {
-            base.lock.unlock();
-            return krn.errors.PosixError.EAGAIN;
-        }
-
-        var wq_node = krn.wq.WaitQueueNode.init(krn.task.current());
-        wq_node.setup();
-
-        base.rw_queue.addToQueue(&wq_node);
-        base.lock.unlock();
-        base.rw_queue.waitIfInQueue(&wq_node, true, 0);
-
-        if (krn.task.current().hasPendingSignal())
-            return krn.errors.PosixError.ERESTARTSYS;
-        base.lock.lock();
-        new_pkt = base.dequeueNoLock();
-    }
-    base.lock.unlock();
-
-    const pkt = new_pkt.?;
+    _ = try msg.iovecs();
+    const pkt = try base.recvPacket(flags);
     defer pkt.release();
-
-    var ret_size: usize = 0;
 
     const ip_start: usize = krn.net.ETH_HEADER_LEN;
     if (pkt.data.len < ip_start + @sizeOf(krn.net.ipv4.ip.IpHeader))
         return krn.errors.PosixError.EINVAL;
 
-    const ip_h: *align(1) const krn.net.ipv4.ip.IpHeader =
-        @ptrCast(pkt.data[ip_start..].ptr);
+    const ip_h = try pkt.getIpHeader();
     const ip_len: usize = std.mem.bigToNative(u16, ip_h.tot_len);
 
     if (ip_len < @sizeOf(krn.net.ipv4.ip.IpHeader) or
@@ -182,34 +155,9 @@ fn recvmsg(
 
     const packet_data = pkt.data[ip_start..][0..ip_len];
 
-    if (msg.name) |name| {
-        const sin = krn.socket.sockaddr_in{ .port = 0, .addr = ip_h.saddr };
-        const len = @min(msg.namelen, @sizeOf(krn.socket.sockaddr_in));
-        const src: [*]const u8 = @ptrCast(&sin);
-        const dst: [*]u8 = @ptrCast(name);
-        @memcpy(dst[0..len], src[0..len]);
-        msg.namelen = @sizeOf(krn.socket.sockaddr_in);
-    } else {
-        msg.namelen = 0;
-    }
-
-    for (iovecs) |iov| {
-        if (ret_size == packet_data.len)
-            break;
-        if (iov.len == 0)
-            continue;
-        const buf = iov.base orelse
-            return if (ret_size > 0)
-                ret_size
-            else
-                krn.errors.PosixError.EFAULT;
-        const got = @min(iov.len, packet_data.len - ret_size);
-        @memcpy(buf[0..got], packet_data[ret_size..][0..got]);
-        ret_size += got;
-        if (got < iov.len)
-            break;
-    }
-    return ret_size;
+    const sin = krn.socket.sockaddr_in{ .port = 0, .addr = ip_h.saddr };
+    msg.putName(std.mem.asBytes(&sin));
+    return try msg.recvDatagram(packet_data, flags);
 }
 
 fn release(base: *krn.socket.Socket) !void {

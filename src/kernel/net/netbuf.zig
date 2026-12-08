@@ -112,7 +112,7 @@ pub const Netbuf = struct {
 
     pub fn getIpHeader(self: *Netbuf) !*align(1) krn.net.ipv4.ip.IpHeader {
         if (
-            self.data.len < 
+            self.data.len <
             @sizeOf(krn.net.EthernetHeader) + @sizeOf(krn.net.ipv4.ip.IpHeader)
         ) {
             return krn.errors.PosixError.EINVAL;
