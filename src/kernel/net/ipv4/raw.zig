@@ -107,29 +107,21 @@ fn sendmsg(
         return krn.errors.PosixError.ENOMEM;
     errdefer netbuf.release();
 
-    // Write ICMP packet content
+    // Write packet content
     try netbuf.pull(packet_size - payload_len);
     try netbuf.writeData(payload[0..payload_len]);
 
-    // Write the IP packet content
-    try netbuf.push(krn.net.ipv4.IP_HEADER_LEN);
-    const ipheader = netbuf.getPtr(krn.net.ipv4.ip.IpHeader);
-    ipheader.vers_ihl = 0x45;
-    ipheader.ttl = self.ttl;
-    ipheader.protocol = base.protocol;
-    ipheader.frag_off = std.mem.nativeToBig(u16, krn.net.ipv4.ip.IP_DF);
-    ipheader.tos = 0;
-    ipheader.tot_len = std.mem.nativeToBig(u16, @intCast(ip_len));
-    ipheader.id = 0;
-    ipheader.saddr = if (self.local_addr != 0) self.local_addr else @bitCast(saddr);
-    ipheader.daddr = if (self.remote_addr != 0) self.remote_addr else daddr_in.addr;
-    ipheader.check = std.mem.nativeToBig(u16, ipheader.csum());
+    // Pass the netbuf down the stack to L3
+    try krn.net.ipv4.ip.output(
+        netbuf,
+        &next_hop,
+        if (self.local_addr != 0) self.local_addr else @bitCast(saddr),
+        if (self.remote_addr != 0) self.remote_addr else daddr_in.addr,
+        base.protocol,
+        self.ttl,
+        true
+    );
 
-    const sent = arp.output(netbuf, @bitCast(next_hop.daddr)) catch {
-        return krn.errors.PosixError.EHOSTUNREACH;
-    };
-    if (sent)
-        netbuf.release();
     return payload_len;
 }
 
@@ -138,42 +130,15 @@ fn recvmsg(
     msg: *krn.socket.MsgHdr,
     flags: u32
 ) !usize {
-    _ = flags;
-    const iovecs = try msg.iovecs();
-    base.lock.lock();
-
-    var new_pkt = base.dequeueNoLock();
-    while (new_pkt == null) {
-        if (base.file.flags & krn.fs.file.O_NONBLOCK != 0) {
-            base.lock.unlock();
-            return krn.errors.PosixError.EAGAIN;
-        }
-
-        var wq_node = krn.wq.WaitQueueNode.init(krn.task.current());
-        wq_node.setup();
-
-        base.rw_queue.addToQueue(&wq_node);
-        base.lock.unlock();
-        base.rw_queue.waitIfInQueue(&wq_node, true, 0);
-
-        if (krn.task.current().hasPendingSignal())
-            return krn.errors.PosixError.ERESTARTSYS;
-        base.lock.lock();
-        new_pkt = base.dequeueNoLock();
-    }
-    base.lock.unlock();
-
-    const pkt = new_pkt.?;
+    _ = try msg.iovecs();
+    const pkt = try base.recvPacket(flags);
     defer pkt.release();
-
-    var ret_size: usize = 0;
 
     const ip_start: usize = krn.net.ETH_HEADER_LEN;
     if (pkt.data.len < ip_start + @sizeOf(krn.net.ipv4.ip.IpHeader))
         return krn.errors.PosixError.EINVAL;
 
-    const ip_h: *align(1) const krn.net.ipv4.ip.IpHeader =
-        @ptrCast(pkt.data[ip_start..].ptr);
+    const ip_h = try pkt.getIpHeader();
     const ip_len: usize = std.mem.bigToNative(u16, ip_h.tot_len);
 
     if (ip_len < @sizeOf(krn.net.ipv4.ip.IpHeader) or
@@ -182,48 +147,18 @@ fn recvmsg(
 
     const packet_data = pkt.data[ip_start..][0..ip_len];
 
-    if (msg.name) |name| {
-        const sin = krn.socket.sockaddr_in{ .port = 0, .addr = ip_h.saddr };
-        const len = @min(msg.namelen, @sizeOf(krn.socket.sockaddr_in));
-        const src: [*]const u8 = @ptrCast(&sin);
-        const dst: [*]u8 = @ptrCast(name);
-        @memcpy(dst[0..len], src[0..len]);
-        msg.namelen = @sizeOf(krn.socket.sockaddr_in);
-    } else {
-        msg.namelen = 0;
-    }
-
-    for (iovecs) |iov| {
-        if (ret_size == packet_data.len)
-            break;
-        if (iov.len == 0)
-            continue;
-        const buf = iov.base orelse
-            return if (ret_size > 0)
-                ret_size
-            else
-                krn.errors.PosixError.EFAULT;
-        const got = @min(iov.len, packet_data.len - ret_size);
-        @memcpy(buf[0..got], packet_data[ret_size..][0..got]);
-        ret_size += got;
-        if (got < iov.len)
-            break;
-    }
-    return ret_size;
+    const sin = krn.socket.sockaddr_in{ .port = 0, .addr = ip_h.saddr };
+    msg.putName(std.mem.asBytes(&sin));
+    return try msg.recvDatagram(packet_data, flags);
 }
 
 fn release(base: *krn.socket.Socket) !void {
     const self: *krn.net.ipv4.af_inet.IPv4Socket = @fieldParentPtr("sock", base);
-    switch (self.sock.socket_type) {
-        krn.socket.SOCK_RAW => krn.net.ipv4.raw.del(&self.sock),
-        else => {
-            // TODO: other types;
-        },
-    }
+    del(&self.sock);
     krn.mm.kfree(self);
 }
 
-fn setopt(
+pub fn setopt(
     base: *krn.socket.Socket,
     level: u32,
     optname: i32,
@@ -266,7 +201,7 @@ fn bind(base: *krn.socket.Socket, addr: *anyopaque, addrlen: u32) !void {
     self.local_addr = addr_in.addr;
 }
 
-fn getName(base: *krn.socket.Socket, addr: *krn.socket.sockaddr, peer: bool) !usize {
+pub fn getName(base: *krn.socket.Socket, addr: *krn.socket.sockaddr, peer: bool) !usize {
     // TODO: implement getpeername
     if (peer)
         return krn.errors.PosixError.EINVAL;
@@ -274,11 +209,11 @@ fn getName(base: *krn.socket.Socket, addr: *krn.socket.sockaddr, peer: bool) !us
     addr.sa_family = krn.socket.AF_INET;
     const addr_in: *krn.socket.sockaddr_in = @ptrCast(@alignCast(addr));
     addr_in.addr = self.local_addr;
-    addr_in.port = 0;
+    addr_in.port = std.mem.nativeToBig(u16, self.local_port);
     return @sizeOf(krn.socket.sockaddr_in);
 }
 
-fn poll(
+pub fn poll(
     base: *krn.socket.Socket,
     pollfd: *krn.poll.PollFd,
     poll_table: ?*krn.poll.PollTable

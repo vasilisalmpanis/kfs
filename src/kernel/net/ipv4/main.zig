@@ -1,6 +1,7 @@
 const kernel = @import("../../main.zig");
 pub const af_inet = @import("./af_inet.zig");
 pub const raw = @import("raw.zig");
+pub const udp = @import("udp.zig");
 
 pub const ip = @import("./ip.zig");
 pub const route = @import("./route.zig");
@@ -61,4 +62,5 @@ pub const IP_HEADER_LEN: usize = @sizeOf(ip.IpHeader);
 
 pub fn init() void {
     kernel.socket.net_families[kernel.socket.AF_INET] = &af_inet.inet_family;
+    udp.init();
 }

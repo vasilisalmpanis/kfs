@@ -2,6 +2,7 @@ const std = @import("std");
 const in = @import("main.zig");
 const krn = @import("../../main.zig");
 const icmp = @import("icmp.zig");
+const udp = @import("udp.zig");
 
 pub const IP_DF: u16 = 0x4000; // Don't fragment
 
@@ -44,7 +45,7 @@ pub const IpHeader = extern struct {
         return @truncate(self.vers_ihl >> 4);
     }
 
-    pub inline fn ihl(self: *IpHeader) u4 {
+    pub inline fn ihl(self: *align(1) IpHeader) u4 {
         return @truncate(self.vers_ihl & 0x0f);
     }
 
@@ -56,6 +57,50 @@ pub const IpHeader = extern struct {
         self.check = std.mem.nativeToBig(u16, self.csum());
     }
 };
+
+// Plumbing for IP id field
+var ip_id = std.atomic.Value(u16).init(0);
+
+fn nextId() u16 {
+    return ip_id.fetchAdd(1, .monotonic);
+}
+
+pub fn output(
+    pkt: *krn.net.Netbuf,
+    next_hop: *const krn.net.ipv4.route.Hop,
+    saddr: u32,
+    daddr: u32,
+    protocol: u8,
+    ttl: u8,
+    df: bool,
+) !void {
+    // 1. Save the payload len
+    const l4_len = pkt.data.len - pkt.pos;
+
+    // 2. Build the IP header
+    try pkt.push(krn.net.ipv4.IP_HEADER_LEN);
+    const ipheader = pkt.getPtr(IpHeader);
+    ipheader.vers_ihl = 0x45;
+    ipheader.ttl = ttl;
+    ipheader.protocol = protocol;
+    ipheader.frag_off = std.mem.nativeToBig(u16, if (df) IP_DF else 0);
+    ipheader.tos = 0;
+    ipheader.tot_len = std.mem.nativeToBig(
+        u16,
+        @intCast(krn.net.ipv4.IP_HEADER_LEN + l4_len)
+    );
+    ipheader.id = std.mem.nativeToBig(u16, nextId());
+    ipheader.saddr = saddr;
+    ipheader.daddr = daddr;
+    ipheader.check = std.mem.nativeToBig(u16, ipheader.csum());
+
+    // 3. Pass the netbuf down the stack to L2
+    const sent = krn.net.arp.output(pkt, @bitCast(next_hop.daddr)) catch {
+        return krn.errors.PosixError.EHOSTUNREACH;
+    };
+    if (sent)
+        pkt.release();
+}
 
 pub fn receive(pkt: *krn.net.Netbuf) !bool {
     if (pkt.pos > pkt.data.len or pkt.data.len - pkt.pos < @sizeOf(IpHeader))
@@ -109,6 +154,7 @@ pub fn receive(pkt: *krn.net.Netbuf) !bool {
 
     if (switch (ip_h.protocol) {
         in.IPPROTO_ICMP    => try icmp.receive(pkt, ip_h),
+        in.IPPROTO_UDP     => try udp.receive(pkt, ip_h),
         else               => blk: {
             krn.logger.INFO(
                 "ip.receive(): TODO: implement ip protocol {d}",
