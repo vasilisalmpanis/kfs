@@ -275,9 +275,11 @@ fn sendmsg(
         return krn.errors.PosixError.ENOMEM;
     errdefer netbuf.release();
 
+    // Write packet content
     try netbuf.pull(packet_size - payload_len);
     try netbuf.writeData(payload[0..payload_len]);
 
+    // Add the L4 header
     try netbuf.push(UDP_HDR_LEN);
     const udp_header = netbuf.getPtr(UDPHeader);
     udp_header.* = UDPHeader.init(
@@ -286,28 +288,17 @@ fn sendmsg(
         @intCast(payload_len)
     );
 
-    // Write the IP packet content
-    try netbuf.push(krn.net.ipv4.IP_HEADER_LEN);
-    const ipheader = netbuf.getPtr(krn.net.ipv4.ip.IpHeader);
-    ipheader.vers_ihl = 0x45;
-    ipheader.ttl = self.ttl;
-    ipheader.protocol = base.protocol;
-    ipheader.frag_off = std.mem.nativeToBig(u16, krn.net.ipv4.ip.IP_DF);
-    ipheader.tos = 0;
-    ipheader.tot_len = std.mem.nativeToBig(u16, @intCast(data_len));
-    ipheader.id = 0;
-    ipheader.saddr = saddr;
-    ipheader.daddr = dst_addr;
-    ipheader.check = std.mem.nativeToBig(u16, ipheader.csum());
-
-    const sent = arp.output(
+    // Pass the netbuf down the stack to L3
+    try krn.net.ipv4.ip.output(
         netbuf,
-        @bitCast(next_hop.daddr)
-    ) catch {
-        return krn.errors.PosixError.EHOSTUNREACH;
-    };
-    if (sent)
-        netbuf.release();
+        &next_hop,
+        saddr,
+        dst_addr,
+        base.protocol,
+        self.ttl,
+        true
+    );
+
     return payload_len;
 }
 
