@@ -9,9 +9,9 @@ pub const IP_DF: u16 = 0x4000; // Don't fragment
 const DEFAULT_FRAG_TIMEOUT_SEC: i32 = 30;
 
 pub const IPFlags = packed struct(u3) {
-    MF: bool,
-    DF: bool,
-    reserved: bool,
+    MF: bool = false,
+    DF: bool = false,
+    reserved: bool = false,
 };
 
 pub const IpHeader = extern struct {
@@ -81,6 +81,34 @@ pub const IpHeader = extern struct {
         self.ttl = 64;
         self.check = std.mem.nativeToBig(u16, self.csum());
     }
+
+    fn setIPHeader(
+        self: *IpHeader,
+        ttl: u8,
+        protocol: u8,
+        saddr: u32,
+        daddr: u32,
+        flags: IPFlags,
+        fragment_offset: u16,
+        payload_len: u16,
+        id: u16,
+    ) !void {
+        const flags_promoted: u16 = @intCast(@as(u3, @bitCast(flags)));
+        const frag_offset: u16 = flags_promoted << 13 | fragment_offset;
+        self.vers_ihl = 0x45;
+        self.ttl = ttl;
+        self.protocol = protocol;
+        self.frag_off = std.mem.nativeToBig(u16, frag_offset);
+        self.tos = 0;
+        self.tot_len = std.mem.nativeToBig(
+            u16,
+            @intCast(krn.net.ipv4.IP_HEADER_LEN_IHL5 + payload_len)
+        );
+        self.id = std.mem.nativeToBig(u16, id);
+        self.saddr = saddr;
+        self.daddr = daddr;
+        self.check = std.mem.nativeToBig(u16, self.csum());
+    }
 };
 
 // Plumbing for IP id field
@@ -88,6 +116,101 @@ var ip_id = std.atomic.Value(u16).init(0);
 
 fn nextId() u16 {
     return ip_id.fetchAdd(1, .monotonic);
+}
+
+const FragmentMetadata = struct {
+    target_mtu: u32 = 0,
+    fragment_count: u32 = 0,
+};
+
+// Aligns the devices MTU down to a number divisible by
+// 8 which also fits more than the IP header length and
+// calculates the number of fragments needed.
+fn calculateFragments(pkt: *krn.net.Netbuf) !FragmentMetadata {
+    var m = FragmentMetadata{};
+
+    if (pkt.dev.mtu >= pkt.IpTotalLen()) {
+        m.fragment_count = 1;
+        return m;
+    }
+
+    m.target_mtu = pkt.dev.mtu - krn.net.ipv4.IP_HEADER_LEN_IHL5;
+
+    if (m.target_mtu % 8 != 0)
+        m.target_mtu = m.target_mtu & 0xFFFFFF8;
+
+    m.target_mtu += krn.net.ipv4.IP_HEADER_LEN_IHL5;
+
+    if (m.target_mtu <= krn.net.ipv4.IP_HEADER_LEN_IHL5)
+        return krn.errors.PosixError.EINVAL; // Maybe change
+
+    m.fragment_count = std.math.divCeil(
+        u32,
+        pkt.IpTotalLen() - krn.net.ipv4.IP_HEADER_LEN_IHL5,
+        m.target_mtu - krn.net.ipv4.IP_HEADER_LEN_IHL5
+    ) catch
+        return krn.errors.PosixError.EOVERFLOW;
+
+    return m;
+}
+
+fn outputFragmented(
+    fragment_metadata: FragmentMetadata,
+    l4_len: u16,
+    pkt: *krn.net.Netbuf,
+    next_hop: *const krn.net.ipv4.route.Hop,
+    saddr: u32,
+    daddr: u32,
+    protocol: u8,
+    ttl: u8,
+) !void {
+    var fragment_offset: u32 = 0;
+    const id = nextId();
+    for (0..fragment_metadata.fragment_count) |index| {
+        const last_frag: bool = index == fragment_metadata.fragment_count - 1;
+        const pkt_len = if (!last_frag)
+            fragment_metadata.target_mtu
+        else
+            (l4_len % (fragment_metadata.target_mtu - krn.net.ipv4.IP_HEADER_LEN_IHL5)) + krn.net.ipv4.IP_HEADER_LEN_IHL5;
+        const new_l4_len: u16 = @intCast(pkt_len - krn.net.ipv4.IP_HEADER_LEN_IHL5);
+
+        const new_pkt = krn.net.Netbuf.new(
+                pkt.dev,
+                pkt_len + krn.net.ETH_HEADER_LEN
+        ) orelse
+            return krn.errors.PosixError.ENOMEM;
+        errdefer new_pkt.release();
+
+        new_pkt.pos = krn.net.ETH_HEADER_LEN + krn.net.ipv4.IP_HEADER_LEN_IHL5;
+        try new_pkt.writeData(
+            pkt.data[pkt.pos + fragment_offset..pkt.pos + fragment_offset + new_l4_len]
+        );
+
+        try new_pkt.push(krn.net.ipv4.IP_HEADER_LEN_IHL5);
+        const ip_header = new_pkt.getPtr(IpHeader);
+
+        const ip_flags = IPFlags{
+            .MF = !last_frag,
+        };
+        try ip_header.setIPHeader(
+            ttl,
+            protocol,
+            saddr,
+            daddr,
+            ip_flags,
+            @intCast(fragment_offset / 8),
+            @intCast(new_l4_len),
+            id
+        );
+        fragment_offset += new_l4_len;
+
+        const sent = krn.net.arp.output(new_pkt, @bitCast(next_hop.daddr)) catch {
+            return krn.errors.PosixError.EHOSTUNREACH;
+        };
+
+        if (sent)
+            new_pkt.release();
+    }
 }
 
 pub fn output(
@@ -99,32 +222,49 @@ pub fn output(
     ttl: u8,
     df: bool,
 ) !void {
-    // 1. Save the payload len
-    const l4_len = pkt.data.len - pkt.pos;
+    // 1. Calcalute len of payload
+    const l4_len: u16 = @intCast(pkt.data.len - pkt.pos);
 
-    // 2. Build the IP header
-    try pkt.push(krn.net.ipv4.IP_HEADER_LEN_IHL5);
-    const ipheader = pkt.getPtr(IpHeader);
-    ipheader.vers_ihl = 0x45;
-    ipheader.ttl = ttl;
-    ipheader.protocol = protocol;
-    ipheader.frag_off = std.mem.nativeToBig(u16, if (df) IP_DF else 0);
-    ipheader.tos = 0;
-    ipheader.tot_len = std.mem.nativeToBig(
-        u16,
-        @intCast(krn.net.ipv4.IP_HEADER_LEN_IHL5 + l4_len)
-    );
-    ipheader.id = std.mem.nativeToBig(u16, nextId());
-    ipheader.saddr = saddr;
-    ipheader.daddr = daddr;
-    ipheader.check = std.mem.nativeToBig(u16, ipheader.csum());
+    // 2. Check if fragmentation is needed
+    const fragment_metadata = try calculateFragments(pkt);
+    if (df and fragment_metadata.fragment_count > 1)
+        return krn.errors.PosixError.EMSGSIZE;
 
-    // 3. Pass the netbuf down the stack to L2
-    const sent = krn.net.arp.output(pkt, @bitCast(next_hop.daddr)) catch {
-        return krn.errors.PosixError.EHOSTUNREACH;
-    };
-    if (sent)
+    if (fragment_metadata.fragment_count == 1) {
+        // Output Singled Packet
+        try pkt.push(krn.net.ipv4.IP_HEADER_LEN_IHL5);
+        const ipheader = pkt.getPtr(IpHeader);
+
+        try ipheader.setIPHeader(
+            ttl,
+            protocol,
+            saddr,
+            daddr,
+            .{},
+            0,
+            l4_len,
+            nextId()
+        );
+        const sent = krn.net.arp.output(pkt, @bitCast(next_hop.daddr)) catch {
+            return krn.errors.PosixError.EHOSTUNREACH;
+        };
+        if (sent)
+            pkt.release();
+    } else {
+        // Fragmentation
+        try outputFragmented(
+            fragment_metadata,
+            l4_len,
+            pkt,
+            next_hop,
+            saddr,
+            daddr,
+            protocol,
+            ttl
+        );
         pkt.release();
+    }
+
 }
 
 // Hashmap (source address + destination address + protocol + id
@@ -287,7 +427,6 @@ const FragmentValue = struct {
 fn fragmentTimer(timer: *krn.timer.Timer) void {
     _ = timer;
 }
-
 
 // packet comes (fragmented)
 // insert to list sorted way based on offset
