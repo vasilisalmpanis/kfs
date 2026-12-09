@@ -1301,9 +1301,9 @@ pub const kernel = struct {
 
             pub const ip = struct {
                 pub const IPFlags = packed struct {
-                    MF : bool,
-                    DF : bool,
-                    reserved : bool,
+                    MF : bool= false,
+                    DF : bool= false,
+                    reserved : bool= false,
                 };
 
                 pub const IpHeader = extern struct {
@@ -1427,6 +1427,7 @@ pub const kernel = struct {
 
         pub const netbuf = struct {
             pub const Netbuf = struct {
+                head : []u8,
                 data : []u8,
                 lst : kernel.list.ListHead,
                 pos : u32= 0,

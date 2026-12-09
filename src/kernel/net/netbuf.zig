@@ -35,6 +35,7 @@ pub fn dequeue() ?*Netbuf {
 }
 
 pub const Netbuf = struct {
+    head: []u8,
     data: []u8,
     lst: krn.list.ListHead,
     pos: usize = 0,
@@ -48,12 +49,14 @@ pub const Netbuf = struct {
             return null;
         netbuf.lst.setup();
         netbuf.pos = 0;
-        netbuf.data.len = data_len;
+        netbuf.data.len = 0;
+        netbuf.head.len = 0;
         if (data_len != 0) {
-            netbuf.data = krn.mm.kmallocSlice(u8, data_len) orelse {
+            netbuf.head = krn.mm.kmallocSlice(u8, data_len + 2) orelse {
                 netbuf_cache.free(netbuf);
                 return null;
             };
+            netbuf.data = netbuf.head[2..];
             @memset(netbuf.data[0..data_len], 0);
         }
         netbuf.dev = net_dev;
@@ -61,7 +64,7 @@ pub const Netbuf = struct {
     }
 
     pub fn release(self: *Netbuf) void {
-        krn.mm.kfreeSlice(self.data);
+        krn.mm.kfreeSlice(self.head);
         netbuf_cache.free(self);
     }
 
@@ -75,6 +78,12 @@ pub const Netbuf = struct {
         if (num_of_bytes > self.pos)
             return krn.errors.PosixError.EOVERFLOW;
         self.pos -= num_of_bytes;
+    }
+
+    pub fn IpTotalLen(self: *Netbuf) u32 {
+        if (self.data.len < krn.net.ETH_HEADER_LEN)
+            @panic("Processing packet that cannot be transmitted or received\n");
+        return self.data.len - krn.net.ETH_HEADER_LEN;
     }
 
     /// Writes the content of data buffer to the internal
