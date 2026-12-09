@@ -16,6 +16,7 @@ pub fn isDevIoctl(op: u32) bool {
         uif.SIOCGIFHWADDR,
         uif.SIOCGIFINDEX,
         uif.SIOCGIFTXQLEN,
+        uif.SIOCSIFMTU,
         uif.SIOCGIFMAP => true,
         else => false,
     };
@@ -57,7 +58,6 @@ pub fn devIoctl(op: u32, data: usize) !u32 {
         uif.SIOCSIFFLAGS => try net_dev.changeFlags(ifr.ifr_ifru.flags),
         uif.SIOCGIFMETRIC => ifr.ifr_ifru.ivalue = 0,
         // TODO: NetDevice has no MTU yet
-        uif.SIOCGIFMTU => ifr.ifr_ifru.mtu = ETH_DATA_LEN,
         uif.SIOCGIFHWADDR => {
             ifr.ifr_ifru.addr.sa_family = uif.ARPHRD_ETHER;
             ifr.ifr_ifru.addr.sa_data = @splat(0);
@@ -69,6 +69,8 @@ pub fn devIoctl(op: u32, data: usize) !u32 {
         uif.SIOCGIFINDEX => ifr.ifr_ifru.ivalue = @intCast(net_dev.ifindex),
         uif.SIOCGIFTXQLEN => ifr.ifr_ifru.ivalue = 0,
         uif.SIOCGIFMAP => ifr.ifr_ifru.map = std.mem.zeroes(uif.Ifmap),
+        uif.SIOCSIFMTU => try net_dev.setMTU(ifr.ifr_ifru.mtu),
+        uif.SIOCGIFMTU => ifr.ifr_ifru.mtu = @intCast(net_dev.mtu),
         else => return kernel.errors.PosixError.ENOTTY,
     }
     return 0;
