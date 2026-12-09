@@ -17,9 +17,14 @@ fn localhost_xmit(packet: *kernel.net.Netbuf) !void {
     kernel.net.netbuf.enqueue(new_pkt);
 }
 
+fn localhost_change_mtu(self: *kernel.net.dev.NetDevice, mtu: i32) !void {
+    self.mtu = @intCast(mtu);
+}
+
 const localhost_ops = kernel.net.dev.NetDeviceOps{
-    .up     = localhost_up,
-    .xmit   = localhost_xmit,
+    .up         = localhost_up,
+    .xmit       = localhost_xmit,
+    .change_mtu = localhost_change_mtu,
 };
 
 pub var dev: ?*kernel.net.dev.NetDevice = null;

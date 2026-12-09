@@ -2,6 +2,7 @@ const kernel = @import("../../main.zig");
 const std = @import("std");
 
 pub const ETH_ALEN = 6;
+pub const DEFAULT_MTU: u32 = 1500;
 
 const uif = kernel.net.intf;
 
@@ -18,6 +19,7 @@ const IFF_UNSUPPORTED: u32 = uif.IFF_PROMISC | uif.IFF_ALLMULTI;
 pub const NetDeviceOps = struct {
     up:     * const fn(*NetDevice) anyerror!void,
     xmit:   * const fn(packet: *kernel.net.Netbuf) anyerror!void,
+    change_mtu: *const fn(*NetDevice, i32) anyerror!void,
 };
 
 pub const NetDevice = struct {
@@ -35,6 +37,7 @@ pub const NetDevice = struct {
     lock: kernel.Mutex = kernel.Mutex.init(),
     list: kernel.list.ListHead = kernel.list.ListHead.init(),
     ip_list: ?*kernel.net.ipv4.af_inet.IPv4Dev = null,
+    mtu: u32 = DEFAULT_MTU,
 
     pub fn new(
         name: []const u8,
@@ -53,7 +56,12 @@ pub const NetDevice = struct {
         new_dev.list.setup();
         new_dev.priv = null;
         new_dev.ip_list = null;
+        new_dev.mtu = DEFAULT_MTU;
         return new_dev;
+    }
+
+    pub fn setMTU(self: *NetDevice, mtu: i32) !void {
+        return self.ops.change_mtu(self, mtu);
     }
 
     // ip_list helpers below expect self.lock held

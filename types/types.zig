@@ -1405,6 +1405,7 @@ pub const kernel = struct {
             pub const NetDeviceOps = struct {
                 up : *const fn(*kernel.net.dev.NetDevice) anyerror!void,
                 xmit : *const fn(*kernel.net.netbuf.Netbuf) anyerror!void,
+                change_mtu : *const fn(*kernel.net.dev.NetDevice, i32) anyerror!void,
             };
 
             pub const NetDevice = struct {
@@ -1419,6 +1420,7 @@ pub const kernel = struct {
                 lock : kernel.Mutex,
                 list : kernel.list.ListHead,
                 ip_list : ?*kernel.net.ipv4.af_inet.IPv4Dev= null,
+                mtu : u32= 1500,
             };
 
         };
