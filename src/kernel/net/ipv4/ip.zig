@@ -26,7 +26,7 @@ pub const IpHeader = extern struct {
     saddr:      u32 = 0,
     daddr:      u32 = 0,
 
-    pub fn csum(self: *align(1) IpHeader) u16 {
+    pub fn csum(self: *IpHeader) u16 {
         var sum: u32 = 0;
         const header_len = self.headerLen();
         const data: [*]const u8 = @ptrCast(self);
@@ -45,12 +45,12 @@ pub const IpHeader = extern struct {
         return @truncate(~sum);
     }
 
-    pub fn getFlags(self: *align(1) IpHeader) IPFlags {
+    pub fn getFlags(self: *IpHeader) IPFlags {
         const frag_off = std.mem.bigToNative(u16, self.frag_off);
         return @bitCast(@as(u3, @truncate(frag_off >> 13)));
     }
 
-    pub fn getFragOffset(self: *align(1) IpHeader) u16 {
+    pub fn getFragOffset(self: *IpHeader) u16 {
         return (std.mem.bigToNative(u16, self.frag_off) & 0x1fff) * 8;
     }
 
@@ -62,15 +62,15 @@ pub const IpHeader = extern struct {
         return @truncate(self.vers_ihl >> 4);
     }
 
-    pub inline fn ihl(self: *align(1) IpHeader) u4 {
+    pub inline fn ihl(self: *IpHeader) u4 {
         return @truncate(self.vers_ihl & 0x0f);
     }
 
-    pub inline fn headerLen(self: * align(1) IpHeader) usize {
+    pub inline fn headerLen(self: *IpHeader) usize {
         return @as(usize, self.ihl()) * 4;
     }
 
-    pub inline fn totalLen(self: *align(1) IpHeader) usize {
+    pub inline fn totalLen(self: *IpHeader) usize {
         return std.mem.bigToNative(u16, self.tot_len);
     }
 

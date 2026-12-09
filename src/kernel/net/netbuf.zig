@@ -99,18 +99,13 @@ pub const Netbuf = struct {
         if (self.pos + @sizeOf(t) > self.data.len)
             @panic("Out-Of-Bounds cast");
         const addr = @intFromPtr(&self.data[self.pos]);
-        // TODO: Fix buffer alignment. EthernetHeader data
-        // has alignment of 2 but IpHeader has of 4 so maybe
-        // we should move the beginning of the buffer by 2 bytes
-        // to fix this issue.
-        //
-        // if (addr % @alignOf(t) != 0) {
-        //     krn.logger.ERROR("Ptr: 0x{x}, remainder: {d}", .{
-        //         addr,
-        //         addr % @alignOf(t)
-        //     });
-        //     @panic("Unaligned cast");
-        // }
+        if (addr % @alignOf(t) != 0) {
+            krn.logger.ERROR("Ptr: 0x{x}, remainder: {d}", .{
+                addr,
+                addr % @alignOf(t)
+            });
+            @panic("Unaligned cast");
+        }
         return @ptrFromInt(addr);
     }
 
@@ -120,7 +115,7 @@ pub const Netbuf = struct {
         return @ptrCast(@alignCast(self.data.ptr));
     }
 
-    pub fn getIpHeader(self: *Netbuf) !*align(1) krn.net.ipv4.ip.IpHeader {
+    pub fn getIpHeader(self: *Netbuf) !* krn.net.ipv4.ip.IpHeader {
         if (
             self.data.len <
             @sizeOf(krn.net.EthernetHeader) + @sizeOf(krn.net.ipv4.ip.IpHeader)
