@@ -545,9 +545,39 @@ fn e1000_xmit(packet: *kernel.net.Netbuf) !void {
     e1000.sendPacket(phys_addr, @intCast(packet.data.len));
 }
 
+// Normally setting mtu is an operation of the NIC
+// which should flush all pending packets, free DMA
+// memory and allocate new one that fits new MTU. We
+// work around that by allocating DMA of 8K for the NIC
+// by default and only allowing mtu up to that value.
+// When MTU becomes smaller we just kludge in software.
+fn e1000_change_mtu(
+    net_dev: *kernel.net.dev.NetDevice,
+    mtu: i32,
+) !void {
+    const e1000: *E1000Device =
+        @ptrCast(@alignCast(net_dev.priv));
+
+    if (mtu > 8000 or mtu < 68)
+        return kernel.errors.PosixError.EINVAL;
+
+    var rctl = e1000.readCommand(REG_RCTRL);
+
+    if (mtu > 1500) {
+        rctl |= RCTL_LPE;
+    } else {
+        rctl &= ~RCTL_LPE;
+    }
+
+    e1000.writeCommand(REG_RCTRL, rctl);
+    _ = e1000.readCommand(REG_STATUS);
+    net_dev.mtu = @intCast(mtu);
+}
+
 const e1000_ops = kernel.net.dev.NetDeviceOps{
     .up     = e1000_up,
     .xmit   = e1000_xmit,
+    .change_mtu = e1000_change_mtu,
 };
 
 pub fn init() void {
