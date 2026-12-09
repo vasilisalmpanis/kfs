@@ -168,15 +168,15 @@ fn outputFragmented(
     const id = nextId();
     for (0..fragment_metadata.fragment_count) |index| {
         const last_frag: bool = index == fragment_metadata.fragment_count - 1;
-        const pkt_len = if (!last_frag)
-            fragment_metadata.target_mtu
-        else
-            (l4_len % (fragment_metadata.target_mtu - krn.net.ipv4.IP_HEADER_LEN_IHL5)) + krn.net.ipv4.IP_HEADER_LEN_IHL5;
-        const new_l4_len: u16 = @intCast(pkt_len - krn.net.ipv4.IP_HEADER_LEN_IHL5);
+        const new_l4_len: u16 = @intCast(if (!last_frag)
+            fragment_metadata.target_mtu - krn.net.ipv4.IP_HEADER_LEN_IHL5
+            else
+            l4_len - fragment_offset);
+        const pkt_len = new_l4_len + krn.net.ipv4.IP_HEADER_LEN_IHL5;
 
         const new_pkt = krn.net.Netbuf.new(
-                pkt.dev,
-                pkt_len + krn.net.ETH_HEADER_LEN
+            pkt.dev,
+            pkt_len + krn.net.ETH_HEADER_LEN
         ) orelse
             return krn.errors.PosixError.ENOMEM;
         errdefer new_pkt.release();
@@ -240,7 +240,7 @@ pub fn output(
             protocol,
             saddr,
             daddr,
-            .{},
+            .{ .DF = df },
             0,
             l4_len,
             nextId()
@@ -350,8 +350,10 @@ const FragmentValue = struct {
         const ip_h = try head.getIpHeader();
         const new_data_len = self.total_len + ip_h.headerLen();
         const full_pkt_len = new_data_len + krn.net.ETH_HEADER_LEN;
-        const new_data = krn.mm.kmallocSlice(u8, full_pkt_len) orelse
+        const new_head = krn.net.Netbuf.allocHead(full_pkt_len) orelse
             return krn.errors.PosixError.ENOMEM;
+        errdefer krn.mm.kfreeSlice(new_head);
+        const new_data = new_head[krn.net.Netbuf.PAD..];
         const head_total_len = ip_h.totalLen() + krn.net.ETH_HEADER_LEN;
         ip_h.frag_off = 0;
         ip_h.tot_len = std.mem.nativeToBig(u16, @intCast(new_data_len));
@@ -375,8 +377,7 @@ const FragmentValue = struct {
             curr.release();
         }
         head.pos = ip_h.headerLen() + krn.net.ETH_HEADER_LEN;
-        krn.mm.kfreeSlice(head.data);
-        head.data = new_data;
+        head.setHead(new_head);
         const new_ip_h = try head.getIpHeader();
         new_ip_h.check = std.mem.nativeToBig(u16, new_ip_h.csum());
         return head;

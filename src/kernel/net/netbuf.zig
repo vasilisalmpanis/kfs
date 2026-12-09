@@ -35,6 +35,9 @@ pub fn dequeue() ?*Netbuf {
 }
 
 pub const Netbuf = struct {
+    // To align IP header to 4
+    pub const PAD: usize = 2;
+
     head: []u8,
     data: []u8,
     lst: krn.list.ListHead,
@@ -52,11 +55,11 @@ pub const Netbuf = struct {
         netbuf.data.len = 0;
         netbuf.head.len = 0;
         if (data_len != 0) {
-            netbuf.head = krn.mm.kmallocSlice(u8, data_len + 2) orelse {
+            netbuf.head = allocHead(data_len) orelse {
                 netbuf_cache.free(netbuf);
                 return null;
             };
-            netbuf.data = netbuf.head[2..];
+            netbuf.data = netbuf.head[PAD..];
             @memset(netbuf.data[0..data_len], 0);
         }
         netbuf.dev = net_dev;
@@ -66,6 +69,16 @@ pub const Netbuf = struct {
     pub fn release(self: *Netbuf) void {
         krn.mm.kfreeSlice(self.head);
         netbuf_cache.free(self);
+    }
+
+    pub fn allocHead(data_len: usize) ?[]u8 {
+        return krn.mm.kmallocSlice(u8, data_len + PAD);
+    }
+
+    pub fn setHead(self: *Netbuf, new_head: []u8) void {
+        krn.mm.kfreeSlice(self.head);
+        self.head = new_head;
+        self.data = new_head[PAD..];
     }
 
     pub fn pull(self: *Netbuf, num_of_bytes: usize) !void {
