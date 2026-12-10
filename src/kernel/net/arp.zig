@@ -1,5 +1,7 @@
 const std = @import("std");
-const krn = @import("../../main.zig");
+const krn = @import("../main.zig");
+
+pub const ARP_PACKET_LEN = 28;
 
 const ARPHRD_ETHER      : u16 = 1; // Ethernet 10Mbps
 const ARPHRD_IEEE802    : u16 = 6; // IEEE 802.2 Ethernet/TR/TB
@@ -29,24 +31,25 @@ fn sendRequest(
 ) !void {
     const netbuf = krn.net.Netbuf.new(
         dev,
-        krn.net.ETH_HEADER_LEN + @sizeOf(ArpPacket) + @sizeOf(ArpExtension)
+        krn.net.ethernet.ETH_HEADER_LEN + @sizeOf(ArpPacket) + @sizeOf(ArpExtension)
     ) orelse
         return krn.errors.PosixError.ENOMEM;
-    defer netbuf.release();
-
-    const eth_h = netbuf.getPtr(krn.net.EthernetHeader);
-    eth_h.dest_mac = dev.broadcast;
-    eth_h.src_mac = dev.dev_addr;
-    eth_h.eth_type = std.mem.nativeToBig(u16, krn.net.ETH_P_ARP);
-    try netbuf.pull(krn.net.ETH_HEADER_LEN);
+    
+    netbuf.pull(krn.net.ethernet.ETH_HEADER_LEN) catch |err| {
+        netbuf.release();
+        return err;
+    };
 
     const arp_pkt = netbuf.getPtr(ArpPacket);
     arp_pkt.htype = std.mem.nativeToBig(u16, ARPHRD_ETHER);
-    arp_pkt.ptype = std.mem.nativeToBig(u16, krn.net.ETH_P_IP);
-    arp_pkt.hlen = krn.net.ETH_ADDR_LEN;
+    arp_pkt.ptype = std.mem.nativeToBig(u16, krn.net.ethernet.ETH_P_IP);
+    arp_pkt.hlen = krn.net.ethernet.ETH_ADDR_LEN;
     arp_pkt.plen = 4;
     arp_pkt.oper = std.mem.nativeToBig(u16, ARP_REQUEST);
-    try netbuf.pull(@sizeOf(ArpPacket));
+    netbuf.pull(@sizeOf(ArpPacket)) catch |err| {
+        netbuf.release();
+        return err;
+    };
 
     const arp_ext = netbuf.getPtr(ArpExtension);
     arp_ext.sha = dev.dev_addr;
@@ -54,61 +57,81 @@ fn sendRequest(
     arp_ext.tha = @splat(0);
     arp_ext.tpa = target_ip;
 
-    try dev.ops.xmit(netbuf);
-}
-
-fn setEthernetHeader(netbuf: *krn.net.Netbuf, mac_addr: [6]u8) !void {
-    try netbuf.push(krn.net.ETH_HEADER_LEN);
-    const eth_h = netbuf.getPtr(krn.net.EthernetHeader);
-    eth_h.dest_mac = mac_addr;
-    eth_h.src_mac = netbuf.dev.dev_addr;
-    eth_h.eth_type = std.mem.nativeToBig(u16, krn.net.ETH_P_IP);
+    netbuf.push(@sizeOf(ArpPacket)) catch |err| {
+        netbuf.release();
+        return err;
+    };
+    try krn.net.ethernet.output(
+        netbuf,
+        dev.broadcast,
+        krn.net.ethernet.ETH_P_ARP
+    );
 }
 
 /// Sends the IP packet at netbuf.pos to target. If target is not
 /// resolved yet an ARP request is sent and the packet is queued
 /// on the neighbor to be sent when the reply arrives.
-pub fn output(netbuf: *krn.net.Netbuf, target: [4]u8) !bool {
+pub fn output(netbuf: *krn.net.Netbuf, target: [4]u8) !void {
     const dev = netbuf.dev;
     var mac_addr: [6]u8 = @splat(0);
     if (netbuf.dev.flags & (krn.net.intf.IFF_LOOPBACK | krn.net.intf.IFF_NOARP) == 0) {
         const neigh = lookup(dev, target) orelse {
-            const new_neigh = try put(netbuf.dev, target, @splat(0), .NEW);
+            const new_neigh = put(
+                netbuf.dev,
+                target,
+                @splat(0),
+                .NEW
+            ) catch |err| {
+                netbuf.release();
+                return err;
+            };
             const ip_h = netbuf.getPtr(krn.net.ipv4.ip.IpHeader);
             new_neigh.enqueue(netbuf);
             try sendRequest(dev, @bitCast(ip_h.saddr), target);
             new_neigh.state = .PENDING;
-            return false;
+            return;
         };
         if (neigh.state != .VALID) {
             neigh.enqueue(netbuf);
-            return false;
+            return;
         }
         mac_addr = neigh.mac_addr;
     }
-    try setEthernetHeader(netbuf, mac_addr);
-    try dev.ops.xmit(netbuf);
-    return true;
+    try krn.net.ethernet.output(
+        netbuf,
+        mac_addr,
+        krn.net.ethernet.ETH_P_IP
+    );
 }
 
 pub fn reply(
     req: *krn.net.Netbuf,
     arp_packet: *ArpPacket,
     arp_data: *ArpExtension
-) !bool {
+) !void {
     const ip_to_check = arp_data.tpa;
-    _ = req.dev.lookupIP(ip_to_check) orelse
-        return false;
+    _ = req.dev.lookupIP(ip_to_check) orelse {
+        req.release();
+        return;
+    };
 
     arp_packet.oper = std.mem.nativeToBig(u16, ARP_REPLY);
     arp_data.tha = arp_data.sha;
     arp_data.sha = req.dev.dev_addr;
     arp_data.tpa = arp_data.spa;
     arp_data.spa = ip_to_check;
-    return true;
+    req.push(ARP_PACKET_LEN) catch |err| {
+        req.release();
+        return err;
+    };
+    try krn.net.ethernet.output(
+        req,
+        arp_data.tha,
+        krn.net.ethernet.ETH_P_ARP
+    );
 }
 
-pub fn arpReceive(netbuf: *krn.net.Netbuf) !bool {
+pub fn receive(netbuf: *krn.net.Netbuf) !void {
     const arp_pkt: *ArpPacket = @ptrCast(
         @alignCast(&netbuf.data[netbuf.pos])
     );
@@ -117,51 +140,69 @@ pub fn arpReceive(netbuf: *krn.net.Netbuf) !bool {
     var target_ip: [4]u8 = @splat(0);
     var source_ha: [6]u8 = @splat(0);
     var target_ha: [6]u8 = @splat(0);
-    try netbuf.pull(@sizeOf(ArpPacket));
+    netbuf.pull(@sizeOf(ArpPacket)) catch |err| {
+        netbuf.release();
+        return err;
+    };
 
-    if (arp_pkt.hlen != netbuf.dev.addr_len or arp_pkt.plen != 4)
-        return false;
+    if (arp_pkt.hlen != netbuf.dev.addr_len or arp_pkt.plen != 4) {
+        netbuf.release();
+        return;
+    }
 
     switch (
         std.mem.bigToNative(u16, arp_pkt.htype)
     ) {
         ARPHRD_ETHER => {},
         ARPHRD_IEEE802 => @panic("Not implemented, please handle"),
-        else => return false
+        else => {
+            netbuf.release();
+            return ;
+        }
     }
 
     switch (
         std.mem.bigToNative(u16, arp_pkt.ptype)
     ) {
-        krn.net.ETH_P_IP => {},
+        krn.net.ethernet.ETH_P_IP => {},
         else => {
             krn.logger.WARN("Received weird protocol type", .{});
-            return false;
+            netbuf.release();
+            return;
         }
     }
 
     arp_ext = @ptrCast(
         @alignCast(&netbuf.data[netbuf.pos])
     );
-    try netbuf.pull(@sizeOf(ArpExtension));
+    netbuf.pull(@sizeOf(ArpExtension)) catch |err| {
+        netbuf.release();
+        return err;
+    };
     source_ip = arp_ext.spa;
     target_ip = arp_ext.tpa;
     source_ha = arp_ext.sha;
     target_ha = arp_ext.tha;
 
-    if (source_ha[0] & 1 != 0 or std.mem.allEqual(u8, &source_ha, 0))
-        return false;
+    if (source_ha[0] & 1 != 0 or std.mem.allEqual(u8, &source_ha, 0)) {
+        netbuf.release();
+        return;
+    }
 
-    if (!update(netbuf.dev, source_ip, source_ha))
-        _ = try put(netbuf.dev, source_ip, source_ha, .VALID);
+    if (!update(netbuf.dev, source_ip, source_ha)) {
+        _ = put(netbuf.dev, source_ip, source_ha, .VALID) catch |err| {
+            netbuf.release();
+            return err;
+        };
+    }
 
-    return switch (
+    switch (
         std.mem.bigToNative(u16, arp_pkt.oper)
     ) {
         ARP_REQUEST => try reply(netbuf, arp_pkt, arp_ext),
-        ARP_REPLY   => false,
-        else        => false
-    };
+        ARP_REPLY   => netbuf.release(),
+        else        => netbuf.release(),
+    }
 }
 
 var lock = krn.Spinlock.init();
@@ -247,12 +288,11 @@ pub fn update(
     neigh.state = .VALID;
     lock.unlock();
     while (neigh.dequeue()) |netbuf| {
-        setEthernetHeader(netbuf, neigh.mac_addr) catch {
-            netbuf.release();
-            continue;
-        };
-        netbuf.dev.ops.xmit(netbuf) catch {};
-        netbuf.release();
+        krn.net.ethernet.output(
+            netbuf,
+            neigh.mac_addr,
+            krn.net.ethernet.ETH_P_IP
+        ) catch {};
     }
     return true;
 }
