@@ -9,12 +9,12 @@ fn localhost_up(net_dev: *kernel.net.dev.NetDevice) !void {
 }
 
 fn localhost_xmit(packet: *kernel.net.Netbuf) !void {
-    if (packet.dev.flags & kernel.net.intf.IFF_UP == 0)
+    if (packet.dev.flags & kernel.net.intf.IFF_UP == 0) {
+        packet.release();
         return;
-    const new_pkt = packet.clone() orelse
-        return kernel.errors.PosixError.ENOMEM;
-    new_pkt.pos = 0;
-    kernel.net.netbuf.enqueue(new_pkt);
+    }
+    packet.pos = 0;
+    kernel.net.netbuf.enqueue(packet);
 }
 
 fn localhost_change_mtu(self: *kernel.net.dev.NetDevice, mtu: i32) !void {

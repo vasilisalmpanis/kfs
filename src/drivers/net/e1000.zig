@@ -540,9 +540,12 @@ fn e1000_xmit(packet: *kernel.net.Netbuf) !void {
     const e1000: *E1000Device = @ptrCast(@alignCast(packet.dev.priv));
     const phys_addr = kernel.mm.lookupPhys(
         @intFromPtr(packet.data.ptr)
-    ) orelse
+    ) orelse {
+        packet.release();
         return kernel.errors.PosixError.EBADMSG;
+    };
     e1000.sendPacket(phys_addr, @intCast(packet.data.len));
+    packet.release();
 }
 
 // Normally setting mtu is an operation of the NIC

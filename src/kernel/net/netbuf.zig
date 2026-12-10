@@ -1,7 +1,8 @@
 const krn = @import("../main.zig");
 const std = @import("std");
-const arp = @import("ipv4/arp.zig");
+const arp = @import("./arp.zig");
 const ip = @import("ipv4/ip.zig");
+const ethernet = @import("./ethernet.zig");
 
 var lst: ?*Netbuf = null;
 var lock = krn.Spinlock.init();
@@ -94,9 +95,9 @@ pub const Netbuf = struct {
     }
 
     pub fn IpTotalLen(self: *Netbuf) u32 {
-        if (self.data.len < krn.net.ETH_HEADER_LEN)
+        if (self.data.len < krn.net.ethernet.ETH_HEADER_LEN)
             @panic("Processing packet that cannot be transmitted or received\n");
-        return self.data.len - krn.net.ETH_HEADER_LEN;
+        return self.data.len - krn.net.ethernet.ETH_HEADER_LEN;
     }
 
     /// Writes the content of data buffer to the internal
@@ -122,8 +123,8 @@ pub const Netbuf = struct {
         return @ptrFromInt(addr);
     }
 
-    pub fn getEthernetHeader(self: *Netbuf) !*krn.net.EthernetHeader {
-        if (self.data.len < @sizeOf(krn.net.EthernetHeader))
+    pub fn getEthernetHeader(self: *Netbuf) !*krn.net.ethernet.EthernetHeader {
+        if (self.data.len < @sizeOf(krn.net.ethernet.EthernetHeader))
             return krn.errors.PosixError.EINVAL;
         return @ptrCast(@alignCast(self.data.ptr));
     }
@@ -131,12 +132,12 @@ pub const Netbuf = struct {
     pub fn getIpHeader(self: *Netbuf) !* krn.net.ipv4.ip.IpHeader {
         if (
             self.data.len <
-            @sizeOf(krn.net.EthernetHeader) + @sizeOf(krn.net.ipv4.ip.IpHeader)
+            @sizeOf(krn.net.ethernet.EthernetHeader) + @sizeOf(krn.net.ipv4.ip.IpHeader)
         ) {
             return krn.errors.PosixError.EINVAL;
         }
         const addr: u32 = @intFromPtr(self.data.ptr);
-        return @ptrFromInt(addr +  @sizeOf(krn.net.EthernetHeader));
+        return @ptrFromInt(addr +  @sizeOf(krn.net.ethernet.EthernetHeader));
     }
 
     pub fn clone(self: *Netbuf) ?*Netbuf {
@@ -176,10 +177,10 @@ pub const Netbuf = struct {
             }
         );
         switch (std.mem.bigToNative(u16, eth_h.eth_type)) {
-            krn.net.ETH_P_ARP => {
+            krn.net.ethernet.ETH_P_ARP => {
                 krn.logger.INFO("ETH_P_ARP", .{});
             },
-            krn.net.ETH_P_IP => {
+            krn.net.ethernet.ETH_P_IP => {
                 krn.logger.INFO("ETH_P_IP", .{});
             },
             else => krn.logger.INFO("UNKNOWN TYPE", .{}),
@@ -191,32 +192,7 @@ pub const Netbuf = struct {
 fn process(_: ?*const anyopaque) i32 {
     while (true) {
         if (dequeue()) |netbuf| {
-            defer netbuf.release();
-            const eth_header = netbuf.getEthernetHeader() catch
-                continue;
-            // We don't operate in promiscuous mode so the NIC
-            // is supposed to filter out packets other than broadcast
-            // or with dst hardware address other than the NIC's
-
-            netbuf.pull(@sizeOf(krn.net.EthernetHeader)) catch {};
-            netbuf.print();
-
-            if (switch (std.mem.bigToNative(u16, eth_header.eth_type)) {
-                krn.net.ETH_P_ARP   => arp.arpReceive(netbuf) catch false,
-                krn.net.ETH_P_IP    => ip.receive(netbuf) catch false,
-                else                => false,
-            }) {
-                eth_header.makeReply(netbuf.dev);
-                netbuf.dev.ops.xmit(netbuf) catch |err| {
-                    krn.logger.WARN(
-                        "Failed to xmit on {s}: {t}",
-                        .{
-                            std.mem.sliceTo(&netbuf.dev.name, 0),
-                            err
-                        }
-                    );
-                };
-            }
+            ethernet.receive(netbuf) catch {};
         }
     }
     return 0;

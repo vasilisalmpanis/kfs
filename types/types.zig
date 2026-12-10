@@ -1271,6 +1271,15 @@ pub const kernel = struct {
     };
 
     pub const net = struct {
+        pub const ethernet = struct {
+            pub const EthernetHeader = extern struct {
+                dest_mac : [6]u8,
+                src_mac : [6]u8,
+                eth_type : u16,
+            };
+
+        };
+
         pub const ipv4 = struct {
             pub const af_inet = struct {
                 pub const IPv4Dev = struct {
@@ -1364,7 +1373,7 @@ pub const kernel = struct {
 
         pub const arp = struct {
             pub const Neighbor = struct {
-                state : std.net.ipv4.arp.NeighState,
+                state : std.net.arp.NeighState,
                 mac_addr : [6]u8,
                 queue : ?*kernel.net.netbuf.Netbuf= null,
                 lock : kernel.Mutex,
@@ -1436,12 +1445,6 @@ pub const kernel = struct {
 
         };
 
-
-        pub const EthernetHeader = extern struct {
-            dest_mac : [6]u8,
-            src_mac : [6]u8,
-            eth_type : u16,
-        };
 
     };
 

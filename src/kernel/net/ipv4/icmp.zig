@@ -23,23 +23,6 @@ pub const IcmpEchoHeader = extern struct {
     identifier:     u16 = 0,
     sequence:       u16 = 0,
 
-    pub fn makeReply(self: *IcmpEchoHeader, message_len: usize) bool {
-        if (
-            message_len < @sizeOf(IcmpEchoHeader)
-            or self.message_type != ICMP_ECHO
-            or self.code != 0
-        )
-            return false;
-
-        if (self.checksum(message_len) != 0)
-            return false;
-
-        self.message_type = ICMP_ECHOREPLY;
-        self.check = 0;
-        self.check = std.mem.nativeToBig(u16, self.checksum(message_len));
-        return true;
-    }
-
     pub fn checksum(self: *const IcmpEchoHeader, message_len: usize) u16 {
         const bytes: [*]const u8 = @ptrCast(self);
         const message = bytes[0..message_len];
@@ -61,7 +44,7 @@ pub const IcmpEchoHeader = extern struct {
         self: *IcmpEchoHeader,
         msg_len: usize,
         pkt: *krn.net.Netbuf
-    ) bool {
+    ) void {
         _ = self;
         _ = msg_len;
         krn.net.ipv4.raw.map(
@@ -71,33 +54,54 @@ pub const IcmpEchoHeader = extern struct {
         ) catch |err| {
             krn.logger.WARN("err in icmp handleReply(): {t}", .{err});
         };
-        return false;
+        pkt.release();
     }
 };
 
-pub fn receive(pkt: *krn.net.Netbuf, header: *ip.IpHeader) !bool {
-    if (header.ihl() != 5)
-        return false;
+pub fn output(pkt: *krn.net.Netbuf, ip_hdr: *ip.IpHeader) !void {
+    const icmp_len = ip_hdr.totalLen() - ip_hdr.headerLen();
+    const icmp_h= pkt.getPtr(IcmpEchoHeader);
+    if (icmp_h.code != 0) {
+        pkt.release();
+        return;
+    }
 
-    const total_len = std.mem.bigToNative(u16, header.tot_len);
-    const header_len = header.headerLen();
-    if (total_len < header_len)
-        return false;
-    const icmp_len = total_len - header_len;
-    if (
-        icmp_len < @sizeOf(IcmpEchoHeader)
-        or pkt.pos > pkt.data.len
-        or icmp_len > pkt.data.len - pkt.pos
-    )
-        return krn.errors.PosixError.E2BIG;
+    if (icmp_h.checksum(icmp_len) != 0) {
+        pkt.release();
+        return;
+    }
 
-    const icmp_start = pkt.pos;
-    try pkt.pull(@sizeOf(IcmpEchoHeader));
-    const icmp_h: *IcmpEchoHeader = @ptrCast(
-        @alignCast(&pkt.data[icmp_start])
-    );
-    return switch (icmp_h.message_type) {
-        ICMP_ECHO => icmp_h.makeReply(icmp_len),
-        else => icmp_h.handleReply(icmp_len, pkt),
+    icmp_h.message_type = ICMP_ECHOREPLY;
+    icmp_h.check = 0;
+    icmp_h.check = std.mem.nativeToBig(u16, icmp_h.checksum(icmp_len));
+    const next_hop = krn.net.ipv4.route.lookup(ip_hdr.saddr) orelse {
+        pkt.release();
+        return;
     };
+    pkt.dev = next_hop.intf;
+    try ip.output(
+        pkt,
+        &next_hop,
+        ip_hdr.daddr,
+        ip_hdr.saddr,
+        ip_hdr.protocol,
+        64,
+        false,
+    );
+
+}
+
+pub fn receive(pkt: *krn.net.Netbuf, ip_hdr: *ip.IpHeader) !void {
+    const icmp_len = ip_hdr.totalLen() - ip_hdr.headerLen();
+    const icmp_h= pkt.getPtr(IcmpEchoHeader);
+    switch (icmp_h.message_type) {
+        ICMP_ECHO => try output(pkt, ip_hdr),
+        else => {
+            pkt.pull(@sizeOf(IcmpEchoHeader)) catch |err| {
+                pkt.release();
+                return err;
+            };
+            icmp_h.handleReply(icmp_len, pkt);
+        },
+    }
 }
