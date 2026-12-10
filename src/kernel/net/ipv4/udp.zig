@@ -2,7 +2,7 @@ const std = @import("std");
 const krn = @import("../../main.zig");
 const routing = @import("route.zig");
 const devinet = @import("./dev.zig");
-const arp = @import("./arp.zig");
+const arp = @import("../arp.zig");
 const raw = @import("./raw.zig");
 
 const MIN_RANDOM_PORT: u16 = 32768;
@@ -152,23 +152,14 @@ fn bindLocked(
 pub fn receive(
     pkt: *krn.net.Netbuf,
     ip_header: *krn.net.ipv4.ip.IpHeader
-) !bool {
-    const total_len = std.mem.bigToNative(u16, ip_header.tot_len);
-    const header_len = @as(usize, ip_header.ihl()) * 4;
-    if (total_len < header_len)
-        return false;
-    const udp_len = total_len - header_len;
-    if (
-        udp_len < UDP_HDR_LEN
-        or pkt.pos > pkt.data.len
-        or udp_len > pkt.data.len - pkt.pos
-    )
-        return false;
-
+) !void {
+    const udp_len = ip_header.totalLen() - ip_header.headerLen();
     const udp_hdr = pkt.getPtr(UDPHeader);
     const data_len = std.mem.bigToNative(u16, udp_hdr.length);
-    if (data_len < UDP_HDR_LEN or data_len > udp_len)
-        return false;
+    if (data_len < UDP_HDR_LEN or data_len > udp_len) {
+        pkt.release();
+        return;
+    }
 
     lock.lock();
     defer lock.unlock();
@@ -177,12 +168,11 @@ pub fn receive(
         std.mem.bigToNative(u16, udp_hdr.src_port),
         ip_header.daddr,
         std.mem.bigToNative(u16, udp_hdr.dst_port),
-    ) orelse
-        return false;
-    const new_pkt = pkt.clone() orelse
-        return krn.errors.PosixError.ENOMEM;
-    ip_sock.sock.enqueue(new_pkt);
-    return false;
+    ) orelse {
+        pkt.release();
+        return ;
+    };
+    ip_sock.sock.enqueue(pkt);
 }
 
 fn connect(
@@ -267,13 +257,14 @@ fn sendmsg(
     ));
 
     const data_len = krn.net.ipv4.IP_HEADER_LEN_IHL5 + UDP_HDR_LEN + payload_len;
-    const packet_size = krn.net.ETH_HEADER_LEN + data_len;
+    const packet_size = krn.net.ethernet.ETH_HEADER_LEN + data_len;
+    var dispatched = false;
     const netbuf = krn.net.Netbuf.new(
         next_hop.intf,
         packet_size
     ) orelse
         return krn.errors.PosixError.ENOMEM;
-    errdefer netbuf.release();
+    errdefer if (!dispatched) netbuf.release();
 
     // Write packet content
     try netbuf.pull(packet_size - payload_len);
@@ -288,6 +279,7 @@ fn sendmsg(
         @intCast(payload_len)
     );
 
+    dispatched = true;
     // Pass the netbuf down the stack to L3
     try krn.net.ipv4.ip.output(
         netbuf,
@@ -311,7 +303,7 @@ fn recvmsg(
     const pkt = try base.recvPacket(flags);
     defer pkt.release();
 
-    const ip_start: usize = krn.net.ETH_HEADER_LEN;
+    const ip_start: usize = krn.net.ethernet.ETH_HEADER_LEN;
     if (pkt.data.len < ip_start + @sizeOf(krn.net.ipv4.ip.IpHeader))
         return krn.errors.PosixError.EINVAL;
 

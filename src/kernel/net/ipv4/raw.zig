@@ -2,7 +2,7 @@ const std = @import("std");
 const krn = @import("../../main.zig");
 const routing = @import("route.zig");
 const devinet = @import("./dev.zig");
-const arp = @import("./arp.zig");
+const arp = @import("../arp.zig");
 
 pub var sockets: [256]?*krn.socket.Socket = @splat(null);
 pub var lock = krn.Mutex.init();
@@ -102,15 +102,17 @@ fn sendmsg(
     const saddr = devinet.selectAddr(next_hop.dev, next_hop.daddr) orelse
         return krn.errors.PosixError.EADDRNOTAVAIL;
     const ip_len = krn.net.ipv4.IP_HEADER_LEN_IHL5 + payload_len;
-    const packet_size = krn.net.ETH_HEADER_LEN + ip_len;
+    const packet_size = krn.net.ethernet.ETH_HEADER_LEN + ip_len;
+    var dispatched: bool = false;
     const netbuf = krn.net.Netbuf.new(next_hop.intf, packet_size) orelse
         return krn.errors.PosixError.ENOMEM;
-    errdefer netbuf.release();
+    errdefer if (!dispatched) netbuf.release();
 
     // Write packet content
     try netbuf.pull(packet_size - payload_len);
     try netbuf.writeData(payload[0..payload_len]);
 
+    dispatched = true;
     // Pass the netbuf down the stack to L3
     try krn.net.ipv4.ip.output(
         netbuf,
@@ -121,7 +123,6 @@ fn sendmsg(
         self.ttl,
         false
     );
-
     return payload_len;
 }
 
@@ -134,7 +135,7 @@ fn recvmsg(
     const pkt = try base.recvPacket(flags);
     defer pkt.release();
 
-    const ip_start: usize = krn.net.ETH_HEADER_LEN;
+    const ip_start: usize = krn.net.ethernet.ETH_HEADER_LEN;
     if (pkt.data.len < ip_start + @sizeOf(krn.net.ipv4.ip.IpHeader))
         return krn.errors.PosixError.EINVAL;
 

@@ -74,14 +74,6 @@ pub const IpHeader = extern struct {
         return std.mem.bigToNative(u16, self.tot_len);
     }
 
-    pub fn makeReply(self: *IpHeader) void {
-        const source = self.saddr;
-        self.saddr = self.daddr;
-        self.daddr = source;
-        self.ttl = 64;
-        self.check = std.mem.nativeToBig(u16, self.csum());
-    }
-
     fn setIPHeader(
         self: *IpHeader,
         ttl: u8,
@@ -164,6 +156,7 @@ fn outputFragmented(
     protocol: u8,
     ttl: u8,
 ) !void {
+    defer pkt.release();
     var fragment_offset: u32 = 0;
     const id = nextId();
     for (0..fragment_metadata.fragment_count) |index| {
@@ -174,14 +167,15 @@ fn outputFragmented(
             l4_len - fragment_offset);
         const pkt_len = new_l4_len + krn.net.ipv4.IP_HEADER_LEN_IHL5;
 
+        var dispatched = false;
         const new_pkt = krn.net.Netbuf.new(
             pkt.dev,
-            pkt_len + krn.net.ETH_HEADER_LEN
+            pkt_len + krn.net.ethernet.ETH_HEADER_LEN
         ) orelse
             return krn.errors.PosixError.ENOMEM;
-        errdefer new_pkt.release();
+        errdefer if (!dispatched) new_pkt.release();
 
-        new_pkt.pos = krn.net.ETH_HEADER_LEN + krn.net.ipv4.IP_HEADER_LEN_IHL5;
+        new_pkt.pos = krn.net.ethernet.ETH_HEADER_LEN + krn.net.ipv4.IP_HEADER_LEN_IHL5;
         try new_pkt.writeData(
             pkt.data[pkt.pos + fragment_offset..pkt.pos + fragment_offset + new_l4_len]
         );
@@ -204,12 +198,10 @@ fn outputFragmented(
         );
         fragment_offset += new_l4_len;
 
-        const sent = krn.net.arp.output(new_pkt, @bitCast(next_hop.daddr)) catch {
+        dispatched = true;
+        krn.net.arp.output(new_pkt, @bitCast(next_hop.daddr)) catch {
             return krn.errors.PosixError.EHOSTUNREACH;
         };
-
-        if (sent)
-            new_pkt.release();
     }
 }
 
@@ -226,13 +218,21 @@ pub fn output(
     const l4_len: u16 = @intCast(pkt.data.len - pkt.pos);
 
     // 2. Check if fragmentation is needed
-    const fragment_metadata = try calculateFragments(pkt);
-    if (df and fragment_metadata.fragment_count > 1)
+    const fragment_metadata = calculateFragments(pkt) catch |err| {
+        pkt.release();
+        return err;
+    };
+    if (df and fragment_metadata.fragment_count > 1) {
+        pkt.release();
         return krn.errors.PosixError.EMSGSIZE;
+    }
 
     if (fragment_metadata.fragment_count == 1) {
         // Output Singled Packet
-        try pkt.push(krn.net.ipv4.IP_HEADER_LEN_IHL5);
+        pkt.push(krn.net.ipv4.IP_HEADER_LEN_IHL5) catch |err| {
+            pkt.release();
+            return err;
+        };
         const ipheader = pkt.getPtr(IpHeader);
 
         try ipheader.setIPHeader(
@@ -245,11 +245,9 @@ pub fn output(
             l4_len,
             nextId()
         );
-        const sent = krn.net.arp.output(pkt, @bitCast(next_hop.daddr)) catch {
+        krn.net.arp.output(pkt, @bitCast(next_hop.daddr)) catch {
             return krn.errors.PosixError.EHOSTUNREACH;
         };
-        if (sent)
-            pkt.release();
     } else {
         // Fragmentation
         try outputFragmented(
@@ -262,7 +260,6 @@ pub fn output(
             protocol,
             ttl
         );
-        pkt.release();
     }
 
 }
@@ -314,6 +311,17 @@ const FragmentValue = struct {
     }
 
     pub fn release(self: *FragmentValue) void {
+        if (self.fragments) |head| {
+            while(!head.lst.isEmpty()) {
+                const next = head.lst.next.?.entry(
+                    krn.net.Netbuf,
+                    comptime "lst"
+                );
+                next.lst.del();
+                next.release();
+            }
+            head.release();
+        }
         self.fragments = null;
         // TODO:
         // krn.timer.del(&self.timer);
@@ -345,16 +353,18 @@ const FragmentValue = struct {
     fn assembleFragments(self: *FragmentValue) !*krn.net.Netbuf {
         const head = self.fragments orelse
             return krn.errors.PosixError.EFAULT;
-        if (head.lst.isEmpty())
+        if (head.lst.isEmpty()) {
+            self.fragments = null;
             return head;
+        }
         const ip_h = try head.getIpHeader();
         const new_data_len = self.total_len + ip_h.headerLen();
-        const full_pkt_len = new_data_len + krn.net.ETH_HEADER_LEN;
+        const full_pkt_len = new_data_len + krn.net.ethernet.ETH_HEADER_LEN;
         const new_head = krn.net.Netbuf.allocHead(full_pkt_len) orelse
             return krn.errors.PosixError.ENOMEM;
         errdefer krn.mm.kfreeSlice(new_head);
         const new_data = new_head[krn.net.Netbuf.PAD..];
-        const head_total_len = ip_h.totalLen() + krn.net.ETH_HEADER_LEN;
+        const head_total_len = ip_h.totalLen() + krn.net.ethernet.ETH_HEADER_LEN;
         ip_h.frag_off = 0;
         ip_h.tot_len = std.mem.nativeToBig(u16, @intCast(new_data_len));
         @memcpy(
@@ -365,8 +375,8 @@ const FragmentValue = struct {
         while (!head.lst.isEmpty()) {
             const curr = head.lst.next.?.entry(krn.net.Netbuf, "lst");
             const curr_ip_h = try curr.getIpHeader();
-            const curr_ip_h_len = curr_ip_h.headerLen() + krn.net.ETH_HEADER_LEN;
-            const curr_ip_h_totlen = curr_ip_h.totalLen() + krn.net.ETH_HEADER_LEN;
+            const curr_ip_h_len = curr_ip_h.headerLen() + krn.net.ethernet.ETH_HEADER_LEN;
+            const curr_ip_h_totlen = curr_ip_h.totalLen() + krn.net.ethernet.ETH_HEADER_LEN;
             const curr_data_len = curr_ip_h_totlen - curr_ip_h_len;
             @memcpy(
                 new_data[off..off + curr_data_len],
@@ -376,10 +386,11 @@ const FragmentValue = struct {
             curr.lst.del();
             curr.release();
         }
-        head.pos = ip_h.headerLen() + krn.net.ETH_HEADER_LEN;
+        head.pos = ip_h.headerLen() + krn.net.ethernet.ETH_HEADER_LEN;
         head.setHead(new_head);
         const new_ip_h = try head.getIpHeader();
         new_ip_h.check = std.mem.nativeToBig(u16, new_ip_h.csum());
+        self.fragments = null;
         return head;
     }
 
@@ -440,6 +451,8 @@ pub var fragments: std.AutoHashMap(FragmentKey, *FragmentValue) = undefined;
 
 pub fn insertFragment(pkt: *krn.net.Netbuf) !?*krn.net.Netbuf {
     const ip_header = try pkt.getIpHeader();
+    if (ip_header.getFragOffset() == 0 and !ip_header.getFlags().MF)
+        return pkt;
     const proto: u8 = std.mem.bigToNative(u8, ip_header.protocol);
     const saddr: u32 = ip_header.saddr;
     const daddr: u32 = ip_header.daddr;
@@ -456,7 +469,11 @@ pub fn insertFragment(pkt: *krn.net.Netbuf) !?*krn.net.Netbuf {
 
     try value.addFragment(pkt);
     if (value.last_frag and value.zero_frag and value.checkPacketComplete()) {
-        const full_pkt = try value.assembleFragments();
+        const full_pkt = value.assembleFragments() catch {
+            _ = fragments.remove(key);
+            value.release();
+            return null;
+        };
         _ = fragments.remove(key);
         value.release();
         return full_pkt;
@@ -468,34 +485,45 @@ pub fn insertFragment(pkt: *krn.net.Netbuf) !?*krn.net.Netbuf {
     return null;
 }
 
-pub fn receive(pkt: *krn.net.Netbuf) !bool {
-    if (pkt.pos > pkt.data.len or pkt.data.len - pkt.pos < @sizeOf(IpHeader))
-        return krn.errors.PosixError.E2BIG;
-    const ip_h: *IpHeader = @ptrCast(@alignCast(&pkt.data[pkt.pos]));
+pub fn receive(pkt: *krn.net.Netbuf) !void {
+    const ip_h = pkt.getPtr(IpHeader);
     const ihl: u4 = ip_h.ihl();
 
     if (ihl < 5 or ip_h.version() != 4) {
         krn.logger.INFO("ip.receive(): header is not valid!", .{});
-        return false;
+        pkt.release();
+        return;
     }
 
     const header_len = ip_h.headerLen();
     const total_len = std.mem.bigToNative(u16, ip_h.tot_len);
-    if (total_len < header_len)
-        return false;
-    try pkt.pull(header_len);
+    if (total_len < header_len) {
+        pkt.release();
+        return;
+    }
+    pkt.pull(header_len) catch |err| {
+        pkt.release();
+        return err;
+    };
 
     if (!ip_h.verifyCsum()) {
         krn.logger.INFO("ip.receive(): CSUM is not valid!", .{});
-        return false;
+        pkt.release();
+        return;
     }
-    if (ip_h.ttl == 0)
-        return false;
+    if (ip_h.ttl == 0) {
+        pkt.release();
+        return;
+    }
 
-    const rt = krn.net.ipv4.route.lookup(ip_h.daddr) orelse
-        return false;
-    if (!rt.local)
-        return false;
+    const rt = krn.net.ipv4.route.lookup(ip_h.daddr) orelse {
+        pkt.release();
+        return;
+    };
+    if (!rt.local) {
+        pkt.release();
+        return;
+    }
     const source: [4]u8 = @bitCast(ip_h.saddr);
 
     const from_lo: bool = pkt.dev.flags & krn.net.intf.IFF_LOOPBACK != 0;
@@ -510,43 +538,32 @@ pub fn receive(pkt: *krn.net.Netbuf) !bool {
             "ip.receive(): not correct or local ip: {any}",
             .{source}
         );
-        return false;
+        pkt.release();
+        return;
     }
 
-    const cloned_pkt = pkt.clone() orelse
-        return false;
-    const full_pkt = try insertFragment(cloned_pkt) orelse
-        return false;
+    const _full_pkt = insertFragment(pkt) catch |err| {
+        pkt.release();
+        return err;
+    };
+    const full_pkt = _full_pkt orelse {
+        return;
+    };
     const full_ip_h: *IpHeader = @ptrCast(@alignCast(
-        &full_pkt.data[krn.net.ETH_HEADER_LEN]
+        &full_pkt.data[krn.net.ethernet.ETH_HEADER_LEN]
     ));
 
-    if (switch (full_ip_h.protocol) {
+    switch (full_ip_h.protocol) {
         in.IPPROTO_ICMP    => try icmp.receive(full_pkt, full_ip_h),
         in.IPPROTO_UDP     => try udp.receive(full_pkt, full_ip_h),
-        else               => blk: {
+        else               => {
             krn.logger.INFO(
                 "ip.receive(): TODO: implement ip protocol {d}",
-                .{ip_h.protocol}
+                .{full_ip_h.protocol}
             );
-            break :blk false;
+            full_pkt.release();
         }
-    }) {
-        full_ip_h.makeReply();
-        const eth_header = try full_pkt.getEthernetHeader();
-        eth_header.makeReply(full_pkt.dev);
-        full_pkt.dev.ops.xmit(full_pkt) catch |err| {
-            krn.logger.WARN(
-                "Failed to xmit on {s}: {t}",
-                .{
-                    std.mem.sliceTo(&full_pkt.dev.name, 0),
-                    err
-                }
-            );
-        };
-        return false;
     }
-    return false;
 }
 
 pub fn init() void {
