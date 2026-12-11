@@ -154,7 +154,10 @@ pub fn receive(
     ip_header: *krn.net.ipv4.ip.IpHeader
 ) !void {
     const udp_len = ip_header.totalLen() - ip_header.headerLen();
-    const udp_hdr = pkt.getPtr(UDPHeader);
+    const udp_hdr = pkt.getPtr(UDPHeader) catch {
+        pkt.release();
+        return;
+    };
     const data_len = std.mem.bigToNative(u16, udp_hdr.length);
     if (data_len < UDP_HDR_LEN or data_len > udp_len) {
         pkt.release();
@@ -272,7 +275,7 @@ fn sendmsg(
 
     // Add the L4 header
     try netbuf.push(UDP_HDR_LEN);
-    const udp_header = netbuf.getPtr(UDPHeader);
+    const udp_header = try netbuf.getPtr(UDPHeader);
     udp_header.* = UDPHeader.init(
         local_port,
         dst_port,
@@ -320,7 +323,7 @@ fn recvmsg(
         pkt.pos != ip_start + header_len)
         return krn.errors.PosixError.EINVAL;
 
-    const udp_hdr = pkt.getPtr(UDPHeader);
+    const udp_hdr = try pkt.getPtr(UDPHeader);
     const udp_len = std.mem.bigToNative(u16, udp_hdr.length);
     if (udp_len < UDP_HDR_LEN or udp_len > ip_len - header_len)
         return krn.errors.PosixError.EINVAL;

@@ -40,7 +40,10 @@ fn sendRequest(
         return err;
     };
 
-    const arp_pkt = netbuf.getPtr(ArpPacket);
+    const arp_pkt = netbuf.getPtr(ArpPacket) catch |err| {
+        netbuf.release();
+        return err;
+    };
     arp_pkt.htype = std.mem.nativeToBig(u16, ARPHRD_ETHER);
     arp_pkt.ptype = std.mem.nativeToBig(u16, krn.net.ethernet.ETH_P_IP);
     arp_pkt.hlen = krn.net.ethernet.ETH_ADDR_LEN;
@@ -51,7 +54,10 @@ fn sendRequest(
         return err;
     };
 
-    const arp_ext = netbuf.getPtr(ArpExtension);
+    const arp_ext = netbuf.getPtr(ArpExtension) catch |err| {
+        netbuf.release();
+        return err;
+    };
     arp_ext.sha = dev.dev_addr;
     arp_ext.spa = sender_ip;
     arp_ext.tha = @splat(0);
@@ -85,9 +91,14 @@ pub fn output(netbuf: *krn.net.Netbuf, target: [4]u8) !void {
                 netbuf.release();
                 return err;
             };
-            const ip_h = netbuf.getPtr(krn.net.ipv4.ip.IpHeader);
+            const ip_h = netbuf.getPtr(krn.net.ipv4.ip.IpHeader) catch |err| {
+                netbuf.release();
+                return err;
+            };
+            // netbuf may be sent and freed as soon as it is queued
+            const saddr = ip_h.saddr;
             new_neigh.enqueue(netbuf);
-            try sendRequest(dev, @bitCast(ip_h.saddr), target);
+            try sendRequest(dev, @bitCast(saddr), target);
             new_neigh.state = .PENDING;
             return;
         };

@@ -181,7 +181,7 @@ fn outputFragmented(
         );
 
         try new_pkt.push(krn.net.ipv4.IP_HEADER_LEN_IHL5);
-        const ip_header = new_pkt.getPtr(IpHeader);
+        const ip_header = try new_pkt.getPtr(IpHeader);
 
         const ip_flags = IPFlags{
             .MF = !last_frag,
@@ -233,7 +233,10 @@ pub fn output(
             pkt.release();
             return err;
         };
-        const ipheader = pkt.getPtr(IpHeader);
+        const ipheader = pkt.getPtr(IpHeader) catch |err| {
+            pkt.release();
+            return err;
+        };
 
         try ipheader.setIPHeader(
             ttl,
@@ -486,7 +489,10 @@ pub fn insertFragment(pkt: *krn.net.Netbuf) !?*krn.net.Netbuf {
 }
 
 pub fn receive(pkt: *krn.net.Netbuf) !void {
-    const ip_h = pkt.getPtr(IpHeader);
+    const ip_h = pkt.getPtr(IpHeader) catch {
+        pkt.release();
+        return;
+    };
     const ihl: u4 = ip_h.ihl();
 
     if (ihl < 5 or ip_h.version() != 4) {

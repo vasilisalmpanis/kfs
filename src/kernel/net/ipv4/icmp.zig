@@ -60,7 +60,10 @@ pub const IcmpEchoHeader = extern struct {
 
 pub fn output(pkt: *krn.net.Netbuf, ip_hdr: *ip.IpHeader) !void {
     const icmp_len = ip_hdr.totalLen() - ip_hdr.headerLen();
-    const icmp_h= pkt.getPtr(IcmpEchoHeader);
+    const icmp_h = pkt.getPtr(IcmpEchoHeader) catch {
+        pkt.release();
+        return;
+    };
     if (icmp_h.code != 0) {
         pkt.release();
         return;
@@ -93,7 +96,10 @@ pub fn output(pkt: *krn.net.Netbuf, ip_hdr: *ip.IpHeader) !void {
 
 pub fn receive(pkt: *krn.net.Netbuf, ip_hdr: *ip.IpHeader) !void {
     const icmp_len = ip_hdr.totalLen() - ip_hdr.headerLen();
-    const icmp_h= pkt.getPtr(IcmpEchoHeader);
+    const icmp_h = pkt.getPtr(IcmpEchoHeader) catch {
+        pkt.release();
+        return;
+    };
     switch (icmp_h.message_type) {
         ICMP_ECHO => try output(pkt, ip_hdr),
         else => {
