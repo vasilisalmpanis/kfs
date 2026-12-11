@@ -489,24 +489,32 @@ pub fn insertFragment(pkt: *krn.net.Netbuf) !?*krn.net.Netbuf {
 }
 
 pub fn receive(pkt: *krn.net.Netbuf) !void {
+    const ip_start = pkt.pos;
     const ip_h = pkt.getPtr(IpHeader) catch {
         pkt.release();
         return;
     };
     const ihl: u4 = ip_h.ihl();
 
-    if (ihl < 5 or ip_h.version() != 4) {
+    if (ihl != 5 or ip_h.version() != 4) {
         krn.logger.INFO("ip.receive(): header is not valid!", .{});
         pkt.release();
         return;
     }
 
     const header_len = ip_h.headerLen();
-    const total_len = std.mem.bigToNative(u16, ip_h.tot_len);
-    if (total_len < header_len) {
+    const total_len = ip_h.totalLen();
+    if (total_len < header_len or total_len > pkt.data.len - ip_start) {
         pkt.release();
         return;
     }
+
+    // As we already said the NIC can possibly pad the packet
+    // with whatever it wants and this will change our calculcations
+    // about fragments etc. Lets set the length of the packet to be
+    // sizeof(EthernetHeader) + ip_h.total_len which is the actual
+    // length and forget about the possible padding.
+    pkt.data.len = ip_start + total_len;
     pkt.pull(header_len) catch |err| {
         pkt.release();
         return err;
