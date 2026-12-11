@@ -109,9 +109,9 @@ pub const Netbuf = struct {
         @memcpy(self.data[self.pos..][0..data.len], data);
     }
 
-    pub fn getPtr(self: *Netbuf, comptime t: type) *t {
+    pub fn getPtr(self: *Netbuf, comptime t: type) !*t {
         if (self.pos + @sizeOf(t) > self.data.len)
-            @panic("Out-Of-Bounds cast");
+            return krn.errors.PosixError.EINVAL;
         const addr = @intFromPtr(&self.data[self.pos]);
         if (addr % @alignOf(t) != 0) {
             krn.logger.ERROR("Ptr: 0x{x}, remainder: {d}", .{

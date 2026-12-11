@@ -59,7 +59,10 @@ pub fn output(pkt: *krn.net.Netbuf, dst: [ETH_ADDR_LEN]u8, eth_type: u16) !void 
         pkt.release();
         return err;
     };
-    const eth_header = pkt.getPtr(EthernetHeader);
+    const eth_header = pkt.getPtr(EthernetHeader) catch |err| {
+        pkt.release();
+        return err;
+    };
     eth_header.setHeader(pkt.dev.dev_addr, dst, eth_type);
     pkt.dev.ops.xmit(pkt) catch |err| {
         krn.logger.WARN("Failed to xmit: {t}", .{err});
