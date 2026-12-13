@@ -155,6 +155,19 @@ pub const Netbuf = struct {
         return new_pkt;
     }
 
+
+    pub fn freePackets(self: *krn.net.Netbuf) void {
+        while(!self.lst.isEmpty()) {
+            const next = self.lst.next.?.entry(
+                krn.net.Netbuf,
+                comptime "lst"
+            );
+            next.lst.del();
+            next.release();
+        }
+        self.release();
+    }
+
     pub fn print(self: *Netbuf) void {
         const eth_h = self.getEthernetHeader() catch {
             krn.logger.INFO(
