@@ -27,7 +27,6 @@ pub const USER_CODE_SEGMENT   = 0x18;
 pub const USER_DATA_SEGMENT   = 0x20;
 
 const ExceptionHandler  = fn (regs: *Regs) *Regs;
-const SyscallHandler    = fn (regs: *Regs) void;
 const ISRHandler        = fn (arg: ?*anyopaque) callconv(.c) void;
 
 pub fn goUserspace() void {
@@ -72,13 +71,11 @@ pub export fn exceptionHandler(state: *Regs) callconv(.c) *Regs {
 pub export fn irqHandler(state: *Regs) callconv(.c) *Regs {
     @setRuntimeSafety(false);
     if (krn.irq.handlers[state.int_no] != null) {
+        const handler: *const ISRHandler = krn.irq.handlers[state.int_no].?;
         if (state.int_no == SYSCALL_INTERRUPT) {
-            const handler: *const SyscallHandler = @ptrCast(krn.irq.handlers[state.int_no].?);
             handler(state);
         } else {
-            const handler: *const ISRHandler = @ptrCast(krn.irq.handlers[state.int_no].?);
-            const arg: ?*anyopaque = krn.irq.args[state.int_no];
-            handler(arg);
+            handler(krn.irq.args[state.int_no]);
         }
     }
 

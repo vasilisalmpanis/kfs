@@ -6,7 +6,10 @@ const systable = @import("table.zig");
 const errors = krn.errors;
 pub const thread = @import("thread.zig");
 
-pub fn syscallsManager(state: *arch.Regs) void {
+pub fn syscallsManager(_arg: ?*anyopaque) callconv(.c) void {
+    const arg = _arg orelse
+        return;
+    const state: *arch.Regs = @ptrCast(@alignCast(arg));
     tsk.current().regs = state.*;
     arch.cpu.enableInterrupts();
     defer arch.cpu.disableInterrupts();

@@ -489,11 +489,11 @@ pub const ATADrive = struct {
 
 var ide_buf: [*]u16 = undefined;
 
-pub fn ata_primary() void {
+pub fn ata_primary(_: ?*anyopaque) callconv(.c) void {
     // kernel.logger.DEBUG("primary\n", .{});
 }
 
-pub fn ata_secondary() void {
+pub fn ata_secondary(_: ?*anyopaque) callconv(.c) void {
     kernel.logger.DEBUG("secondary\n", .{});
 }
 

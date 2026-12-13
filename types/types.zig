@@ -7,7 +7,7 @@ pub const errors = @import("errors.zig");
 pub const loader = struct {
     pub const Module = struct {
         name : []const u8,
-        exit : ?*const fn() void,
+        exit : ?*const fn() callconv(.c) void,
         list : kernel.list.ListHead,
         code : []u8,
     };
@@ -321,7 +321,7 @@ pub const arch = struct {
         pub const tlb_ack = struct {
         };
 
-        pub extern fn shootdownTLB()void;
+        pub extern fn shootdownTLB(?*anyopaque)void;
         pub const VMM = struct {
             pmm : *arch.pmm.PMM,
         };
@@ -666,6 +666,7 @@ pub const arch = struct {
 
         };
 
+        pub extern fn syscallsManager(?*anyopaque)void;
     };
 
     pub const smp = struct {
@@ -834,9 +835,9 @@ pub const kernel = struct {
     };
 
     pub const irq = struct {
-        pub extern fn registerHandler(u32, *const anyopaque, ?*anyopaque)void;
+        pub extern fn registerHandler(u32, *const fn(?*anyopaque) callconv(.c) void, ?*anyopaque)void;
         pub extern fn unregisterHandler(u32)void;
-        pub extern fn registerIPIHandler(u32, *const anyopaque)void;
+        pub extern fn registerIPIHandler(u32, *const fn(?*anyopaque) callconv(.c) void)void;
     };
 
     pub const exceptions = struct {
@@ -1106,9 +1107,9 @@ pub const kernel = struct {
         };
 
         pub const Sigaction = extern struct {
-            handler : extern union { handler: ?*const fn(i32) void, sigaction: ?*const fn(i32, *const kernel.signals.Siginfo, ?*anyopaque) void },
+            handler : extern union { handler: ?*const fn(i32) callconv(.c) void, sigaction: ?*const fn(i32, *const kernel.signals.Siginfo, ?*anyopaque) callconv(.c) void },
             flags : u32,
-            restorer : ?*const fn() void= null,
+            restorer : ?*const fn() callconv(.c) void= null,
             mask : kernel.signals.sigset_t,
         };
 
@@ -1352,6 +1353,16 @@ pub const kernel = struct {
 
             pub const dev = struct {
 
+            };
+
+        };
+
+        pub const arp = struct {
+            pub const Neighbor = struct {
+                state : std.net.ipv4.arp.NeighState,
+                mac_addr : [6]u8,
+                queue : ?*kernel.net.netbuf.Netbuf= null,
+                lock : kernel.Mutex,
             };
 
         };
@@ -2328,6 +2339,8 @@ pub const drivers = struct {
                 partitions : std.array_list.Aligned(*std.storage.partitions.Partition, null),
             };
 
+            pub extern fn ata_primary(?*anyopaque)void;
+            pub extern fn ata_secondary(?*anyopaque)void;
             pub const Iterator = struct {
                 drives : *const std.array_list.Aligned(*drivers.storage.ata.ATADrive, null),
                 current : u32,
@@ -2617,7 +2630,7 @@ pub const api = struct {
     pub extern fn restoreKBD()void;
     pub extern fn setCMOS(*drivers.cmos.CMOS)void;
     pub extern fn restoreCMOS()void;
-    pub extern fn registerHandler(u32, *const anyopaque, ?*anyopaque)void;
+    pub extern fn registerHandler(u32, *const fn(?*anyopaque) callconv(.c) void, ?*anyopaque)void;
     pub extern fn unregisterHandler(u32)void;
     pub extern fn module_panic([*]const u8, u32)void;
 };

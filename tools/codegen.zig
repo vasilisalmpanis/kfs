@@ -164,6 +164,8 @@ fn cleanType(typ: type, writer: *std.Io.Writer) anyerror!void {
                     try writer.print(", ", .{});
             }
             try writer.print(") ", .{});
+            if (_fn.attrs.@"callconv".eql(std.builtin.CallingConvention.c))
+                try writer.print("callconv(.c) ", .{});
             if (_fn.return_type) |ret| {
                 try cleanType(ret, writer);
             } else {
