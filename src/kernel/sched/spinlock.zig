@@ -34,15 +34,15 @@ pub const Spinlock = struct {
     // Can be take in process context.
     pub fn lock_irq_disable(self: *Spinlock) bool {
         const lock_state = arch.cpu.areIntEnabled();
-         
+
         while (true) {
             if (lock_state)
                 arch.cpu.disableInterrupts();
             if (!self.locked.swap(true, .acquire))
                 return lock_state;
-            if (lock_state)                
+            if (lock_state)
                 arch.cpu.enableInterrupts();
-            
+
             // We need to spin with interrupts enabled,
             // else we are stuck here - one pause command
             // with interrupts enabled is not enought no
@@ -51,6 +51,27 @@ pub const Spinlock = struct {
                 std.atomic.spinLoopHint();
         }
         return lock_state;
+    }
+
+    // Takes the lock and disables timers on the current
+    // CPU. This can be used for routines that need to allocate
+    // things inside the critical section, and the timer uses
+    // the same lock.
+    pub fn lock_timers_disable(self: *Spinlock) void {
+        sched.timersDisable();
+        sched.preemtionDisable();
+        while (self.locked.swap(true, .acquire)) {
+            sched.preemtionEnable();
+            sched.timersEnable();
+            std.atomic.spinLoopHint();
+            sched.timersDisable();
+            sched.preemtionDisable();
+        }
+    }
+
+    pub fn unlock_timers_enable(self: *Spinlock) void {
+        self.unlock();
+        sched.timersEnable();
     }
 
     // Enables interrupts after releasing the lock

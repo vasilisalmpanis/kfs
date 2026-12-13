@@ -13,6 +13,20 @@ const arch = @import("arch");
 
 const preemtion_enabled = arch.smp.PerCpu(u32, 0, opaque {});
 
+const timer_enabled = arch.smp.PerCpu(u32, 0, opaque {});
+
+pub fn timersEnable() void {
+    timer_enabled.ptr().* -|= 1;
+}
+
+pub fn timersDisable() void {
+    timer_enabled.ptr().* += 1;
+}
+
+pub inline fn areTimersEnabled() bool {
+    return timer_enabled.get() == 0;
+}
+
 pub fn preemtionEnable() void {
     preemtion_enabled.ptr().* -|= 1;
 }
@@ -98,6 +112,8 @@ fn findNextTask() *tsk.Task {
 }
 
 pub fn schedule() void {
+    if (krn.timer.inCallback())
+        @panic("schedule() called from timer callback");
     if (!isPreemtionEnabled())
         return ;
     const flags = arch.cpu.saveFlagsAndCli();

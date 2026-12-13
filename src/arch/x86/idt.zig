@@ -82,7 +82,10 @@ pub export fn irqHandler(state: *Regs) callconv(.c) *Regs {
     cpu.operations.sendEOI(state.int_no);
     if (state.int_no == TIMER_INTERRUPT) {
         krn.jiffies.accountTick(state);
-        krn.sched.schedule();
+        krn.timer.runFromIrq();
+        // Nested tick on top of running timer callbacks
+        if (!krn.timer.inCallback())
+            krn.sched.schedule();
     }
     _ = processSignalsHelper(state);
 
