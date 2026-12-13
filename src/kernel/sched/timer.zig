@@ -27,6 +27,7 @@ const TimerBase = struct {
     lock:       kernel.Spinlock = kernel.Spinlock.init(),
     head:       ?*Timer = null,
     running:    ?*Timer = null,
+    in_callback: bool = false,
 };
 
 const bases = arch.smp.PerCpu(TimerBase, .{}, opaque {});
@@ -125,7 +126,33 @@ pub fn delSync(t: *Timer) bool {
     return true;
 }
 
-pub fn run() void {
+// Volatile: read by a nested tick on this CPU and sti/cli
+// are not compiler barriers.
+inline fn inCallbackPtr() *volatile bool {
+    return &bases.ptr().in_callback;
+}
+
+pub inline fn inCallback() bool {
+    return inCallbackPtr().*;
+}
+
+// Runs expired timers with interrupts enabled, from the
+// tail of the timer interrupt (softirq-like), so a callback
+// spinning on a lock can still service IPIs.
+pub fn runFromIrq() void {
+    const flag = inCallbackPtr();
+    if (flag.*)
+        return;
+    flag.* = true;
+    arch.cpu.enableInterrupts();
+    run();
+    arch.cpu.disableInterrupts();
+    flag.* = false;
+}
+
+fn run() void {
+    if (!kernel.sched.areTimersEnabled())
+        return;
     const base = bases.ptr();
     var state = base.lock.lock_irq_disable();
     while (base.head) |t| {
