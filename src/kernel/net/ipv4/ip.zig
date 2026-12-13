@@ -295,40 +295,41 @@ const FragmentValue = struct {
     last_frag: bool = false,
     total_len: u32 = 0,
     timer: krn.timer.Timer = undefined,
+    key: FragmentKey = undefined,
 
-    fn new() ?*FragmentValue {
+    fn new(key: FragmentKey) ?*FragmentValue {
         const value = krn.mm.kmalloc(FragmentValue) orelse
             return null;
         value.fragments = null;
         value.zero_frag = false;
         value.last_frag = false;
         value.total_len = 0;
-        // TODO:
-        // value.timer = krn.timer.Timer.init(fragmentTimer);
-        // value.timer.setup();
-        // krn.timer.addTimespec(
-        //     &value.timer,
-        //     .{ .tv_sec = DEFAULT_FRAG_TIMEOUT_SEC, .tv_nsec = 0 },
-        // );
+        value.key = key;
+
+        value.timer = krn.timer.Timer.init(fragmentTimer);
+        value.timer.setup();
+        var spec = krn.time.kernel_timespec{
+            .tv_sec = DEFAULT_FRAG_TIMEOUT_SEC,
+            .tv_nsec = 0
+        };
+        krn.timer.addTimespec(
+            &value.timer,
+            &spec,
+        );
         return value;
     }
 
-    pub fn release(self: *FragmentValue) void {
-        if (self.fragments) |head| {
-            while(!head.lst.isEmpty()) {
-                const next = head.lst.next.?.entry(
-                    krn.net.Netbuf,
-                    comptime "lst"
-                );
-                next.lst.del();
-                next.release();
-            }
-            head.release();
-        }
+    fn destroy(self: *FragmentValue) void {
+        const curr_fragments = self.fragments;
         self.fragments = null;
-        // TODO:
-        // krn.timer.del(&self.timer);
+        if (curr_fragments) |head|
+            head.freePackets();
         krn.mm.kfree(self);
+    }
+
+    pub fn release(self: *FragmentValue) void {
+        _ = krn.timer.del(&self.timer);
+        self.destroy();
     }
 
     fn checkPacketComplete(self: *FragmentValue) bool {
@@ -439,8 +440,22 @@ const FragmentValue = struct {
     }
 };
 
+// The RX kthread runs always on the same CPU (tasks don't migrate)
+// which means that the fragment timer also runs on the same CPU
+// with the task that adds the fragment. Since insert locks with
+// timers disabled the timer can't run together with insert in parallel.
+// This means that here we just free the packets and the value and in
+// other places under the lock we can just del() the timer and destroy
+// the FragmentValue.
 fn fragmentTimer(timer: *krn.timer.Timer) void {
-    _ = timer;
+    const value: *FragmentValue = @fieldParentPtr("timer", timer);
+
+    fragment_lock.lock();
+    const key = value.key;
+    _ = fragments.remove(key);
+    fragment_lock.unlock();
+
+    value.destroy();
 }
 
 // packet comes (fragmented)
@@ -449,7 +464,7 @@ fn fragmentTimer(timer: *krn.timer.Timer) void {
 // if completet remove from cache and enqueue to socket
 // if not complete rearm timer
 // if timer fires, drop the whole chain.
-pub var fragment_lock = krn.Mutex.init();
+pub var fragment_lock = krn.Spinlock.init();
 pub var fragments: std.AutoHashMap(FragmentKey, *FragmentValue) = undefined;
 
 pub fn insertFragment(pkt: *krn.net.Netbuf) !?*krn.net.Netbuf {
@@ -462,13 +477,16 @@ pub fn insertFragment(pkt: *krn.net.Netbuf) !?*krn.net.Netbuf {
     const id: u16 = std.mem.bigToNative(u16, ip_header.id);
     const key = FragmentKey.init(saddr, daddr, proto, id);
 
-    fragment_lock.lock();
-    defer fragment_lock.unlock();
+    fragment_lock.lock_timers_disable();
+    defer fragment_lock.unlock_timers_enable();
 
-    const value = if (fragments.get(key)) |value|
-        value
-    else FragmentValue.new() orelse
+    fragments.ensureUnusedCapacity(1) catch
         return krn.errors.PosixError.ENOMEM;
+
+    const existing = fragments.get(key);
+    const value = existing orelse FragmentValue.new(key) orelse
+        return krn.errors.PosixError.ENOMEM;
+    errdefer if (existing == null) value.release();
 
     try value.addFragment(pkt);
     if (value.last_frag and value.zero_frag and value.checkPacketComplete()) {
@@ -481,10 +499,8 @@ pub fn insertFragment(pkt: *krn.net.Netbuf) !?*krn.net.Netbuf {
         value.release();
         return full_pkt;
     }
-    const res = fragments.getOrPut(key) catch
-        return krn.errors.PosixError.ENOMEM;
-    if (!res.found_existing)
-        res.value_ptr.* = value;
+    if (existing == null)
+        fragments.putAssumeCapacityNoClobber(key, value);
     return null;
 }
 
