@@ -3,10 +3,10 @@ const errors = @import("../syscalls/error-codes.zig").PosixError;
 
 
 /// fn () void;
-pub const ISRHandler = anyopaque;
+pub const ISRHandler = fn(?*anyopaque) callconv(.c) void;
 
 /// fn (regs: *Regs) void;
-pub const ExceptionHandler = anyopaque;
+pub const ExceptionHandler = fn(*arch.Regs) *arch.Regs;
 
 pub var handlers: [arch.IDT_MAX_DESCRIPTORS] ?* const ISRHandler = @splat(null);
 pub var args: [arch.IDT_MAX_DESCRIPTORS] ?*anyopaque = @splat(null);
@@ -109,7 +109,7 @@ pub fn unregisterIPIHandler(raw_irq_num: u32) void {
 pub fn registerExceptionHandler(int_num: u32, hndl: *const ExceptionHandler) void {
     if (int_num >= arch.CPU_EXCEPTION_COUNT)
         @panic("Wrong exception number");
-    handlers[int_num] = hndl;
+    handlers[int_num] = @ptrCast(hndl);
 }
 
 pub fn unregisterExceptionHandler(int_num: u32) void {

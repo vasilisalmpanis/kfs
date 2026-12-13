@@ -103,7 +103,7 @@ pub inline fn invalidatePage(page: usize) void {
     );
 }
 
-pub export fn shootdownTLB() void {
+pub export fn shootdownTLB(_: ?*anyopaque) callconv(.c) void {
     switchToVAS(getCR3());
     tlb_ack.ptr().store(0, .seq_cst); // ACK
 }

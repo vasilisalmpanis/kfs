@@ -212,7 +212,7 @@ pub const Serial = struct {
     }
 };
 
-fn serial_interrupt(_: ?*anyopaque) void {
+fn serial_interrupt(_: ?*anyopaque) callconv(.c) void {
     for (0..MAX_SERIAL_PORTS) |idx| {
         if (getByIndex(idx)) |ser| {
             if (ser.hasPendingInterrupt())
