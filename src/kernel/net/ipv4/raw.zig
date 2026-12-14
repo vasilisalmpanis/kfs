@@ -156,6 +156,10 @@ fn recvmsg(
 fn release(base: *krn.socket.Socket) !void {
     const self: *krn.net.ipv4.af_inet.IPv4Socket = @fieldParentPtr("sock", base);
     del(&self.sock);
+    if (base.pkt_list) |head| {
+        base.pkt_list = null;
+        head.freePackets();
+    }
     krn.mm.kfree(self);
 }
 
