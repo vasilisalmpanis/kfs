@@ -395,8 +395,10 @@ fn release(base: *krn.socket.Socket) !void {
         "sock", base
     );
     del(self);
-    while (base.dequeue()) |pkt|
-        pkt.release();
+    if (base.pkt_list) |head| {
+        base.pkt_list = null;
+        head.freePackets();
+    }
     krn.mm.kfree(self);
 }
 
