@@ -146,6 +146,12 @@ fn calculateFragments(pkt: *krn.net.Netbuf) !FragmentMetadata {
     return m;
 }
 
+fn loopBroadcast(pkt: *krn.net.Netbuf) void {
+    const copy = pkt.clone() orelse
+        return;
+    krn.net.ethernet.loopback(copy, krn.net.ethernet.ETH_P_IP);
+}
+
 fn outputFragmented(
     fragment_metadata: FragmentMetadata,
     l4_len: u16,
@@ -199,6 +205,8 @@ fn outputFragmented(
         fragment_offset += new_l4_len;
 
         dispatched = true;
+        if (next_hop.broadcast)
+            loopBroadcast(new_pkt);
         krn.net.arp.output(new_pkt, next_hop) catch {
             return krn.errors.PosixError.EHOSTUNREACH;
         };
@@ -248,6 +256,8 @@ pub fn output(
             l4_len,
             nextId()
         );
+        if (next_hop.broadcast)
+            loopBroadcast(pkt);
         krn.net.arp.output(pkt, next_hop) catch {
             return krn.errors.PosixError.EHOSTUNREACH;
         };
