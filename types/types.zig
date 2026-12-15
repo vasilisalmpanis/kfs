@@ -1267,6 +1267,7 @@ pub const kernel = struct {
             rw_queue : kernel.wq.WaitQueueHead,
             file : *kernel.fs.file.File,
             ops : *const kernel.socket.ProtocolOps,
+            broadcast : bool= false,
         };
 
     };

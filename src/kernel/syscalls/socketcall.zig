@@ -229,14 +229,15 @@ pub fn getsockopt(
     optval: ?*anyopaque,
     optlen: ?*i32,
 ) !u32 {
-    _ = optlen;
-    _ = optname;
-    _ = level;
-    _ = optval orelse
+    const val = optval orelse
+        return errors.EFAULT;
+    const len = optlen orelse
         return errors.EFAULT;
     const sock = try krn.socket.sockfdLookup(sockfd);
     defer sock.file.ref.put();
 
+    if (level == krn.socket.SOL_SOCKET)
+        try sock.getOpt(optname, val, len);
     return 0;
 }
 
@@ -250,12 +251,10 @@ pub fn setsockopt(
     const sock = try krn.socket.sockfdLookup(sockfd);
     defer sock.file.ref.put();
 
-    krn.logger.INFO("setsockopt\n",.{});
-    if (level == krn.socket.SOL_SOCKET) {
-        // TODO: implement SOL_SOCKET setopt
-    } else {
+    if (level == krn.socket.SOL_SOCKET)
+        try sock.setOpt(optname, optval, optlen)
+    else
         try sock.ops.setopt(sock, level, optname, optval, optlen);
-    }
     return 0;
 }
 
