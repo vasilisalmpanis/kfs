@@ -199,7 +199,7 @@ fn outputFragmented(
         fragment_offset += new_l4_len;
 
         dispatched = true;
-        krn.net.arp.output(new_pkt, @bitCast(next_hop.daddr)) catch {
+        krn.net.arp.output(new_pkt, next_hop) catch {
             return krn.errors.PosixError.EHOSTUNREACH;
         };
     }
@@ -248,7 +248,7 @@ pub fn output(
             l4_len,
             nextId()
         );
-        krn.net.arp.output(pkt, @bitCast(next_hop.daddr)) catch {
+        krn.net.arp.output(pkt, next_hop) catch {
             return krn.errors.PosixError.EHOSTUNREACH;
         };
     } else {
