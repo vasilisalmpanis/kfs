@@ -34,6 +34,7 @@ pub const RTF_UP        : u32 = 0x0001;
 pub const RTF_GATEWAY   : u32 = 0x0002;
 pub const RTF_HOST      : u32 = 0x0004;
 pub const RTF_REJECT    : u32 = 0x0200;
+pub const RTF_BROADCAST : u32 = 0x4000_0000;
 pub const RTF_LOCAL     : u32 = 0x8000_0000;
 
 /// include/uapi/linux/route.h comes from userspace

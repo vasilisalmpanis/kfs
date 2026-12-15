@@ -43,6 +43,14 @@ fn subnet(ifa: *const IPv4Dev) u32 {
     return @as(u32, @bitCast(ifa.ip)) & ifa.mask;
 }
 
+// Point to Point and Host routes don't have
+// broadcast addresses.
+fn hasBroadcast(ifa: *const IPv4Dev) bool {
+    if (@as(u32, @bitCast(ifa.broadcast)) == 0)
+        return false;
+    return ifa.mask != 0xFFFF_FFFF and ifa.mask != std.mem.nativeToBig(u32, 0xFFFF_FFFE);
+}
+
 pub fn selectAddr(net_dev: *kernel.net.dev.NetDevice, dst: u32) ?[4]u8 {
     net_dev.lock.lock();
     defer net_dev.lock.unlock();
@@ -60,6 +68,7 @@ pub fn selectAddr(net_dev: *kernel.net.dev.NetDevice, dst: u32) ?[4]u8 {
 /// Adds the routes owned by an address, e.g. 10.0.2.15/24 on eth0:
 ///   local 10.0.2.15/32  dev eth0   deliver to this host
 ///         10.0.2.0/24   dev eth0   prefix route, skipped for a /32 address
+///   brd   10.0.2.255/32 dev eth0   directed broadcast, needs IFF_BROADCAST
 /// On a loopback device the prefix route is local too, so the whole
 /// 127.0.0.0/8 is accepted.
 /// For eth0 based on device flags the route only gets RTF_UP and not RTF_LOCAL.
@@ -78,13 +87,15 @@ fn addIfaRoutes(net_dev: *kernel.net.dev.NetDevice, ifa: *const IPv4Dev) !void {
     }
     errdefer delIfaRoutes(net_dev, ifa);
     try route.add(net_dev, @bitCast(ifa.ip), 0xFFFF_FFFF, 0, route.RTF_LOCAL);
+    try addBrdRoute(net_dev, ifa);
 }
 
-/// Removes the routes added by addIfaRoutes. The prefix route stays
-/// while another address on the same subnet still uses it.
+/// Removes the routes added by addIfaRoutes. The prefix and broadcast
+/// routes stay until the last address on the device stops using them
 /// Expects ifa to be already removed from net_dev.ip_list
 fn delIfaRoutes(net_dev: *kernel.net.dev.NetDevice, ifa: *const IPv4Dev) void {
     _ = route.del(net_dev, @bitCast(ifa.ip), 0xFFFF_FFFF, 0);
+    delBrdRoute(net_dev, ifa);
     if (ifa.mask == 0xFFFF_FFFF)
         return;
     if (net_dev.ip_list) |head| {
@@ -96,6 +107,43 @@ fn delIfaRoutes(net_dev: *kernel.net.dev.NetDevice, ifa: *const IPv4Dev) void {
         }
     }
     _ = route.del(net_dev, subnet(ifa), ifa.mask, 0);
+}
+
+fn addBrdRoute(net_dev: *kernel.net.dev.NetDevice, ifa: *const IPv4Dev) !void {
+    if (!hasBroadcast(ifa))
+        return;
+    route.add(
+        net_dev, @bitCast(ifa.broadcast), 0xFFFF_FFFF, 0, route.RTF_BROADCAST
+    ) catch |err| {
+        if (err != kernel.errors.PosixError.EEXIST)
+            return err;
+    };
+}
+
+fn delBrdRoute(net_dev: *kernel.net.dev.NetDevice, ifa: *const IPv4Dev) void {
+    if (!hasBroadcast(ifa))
+        return;
+    if (net_dev.ip_list) |head| {
+        var it = head.list.iterator();
+        while (it.next()) |node| {
+            const curr = node.curr.entry(IPv4Dev, "list");
+            if (curr != ifa and hasBroadcast(curr) and
+                std.mem.eql(u8, &curr.broadcast, &ifa.broadcast))
+                return;
+        }
+    }
+    _ = route.del(net_dev, @bitCast(ifa.broadcast), 0xFFFF_FFFF, 0);
+}
+
+fn setBroadcast(net_dev: *kernel.net.dev.NetDevice, ifa: *IPv4Dev, brd: [4]u8) !void {
+    const old = ifa.broadcast;
+    delBrdRoute(net_dev, ifa);
+    ifa.broadcast = brd;
+    addBrdRoute(net_dev, ifa) catch |err| {
+        ifa.broadcast = old;
+        addBrdRoute(net_dev, ifa) catch {};
+        return err;
+    };
 }
 
 pub fn setAddr(
@@ -184,7 +232,7 @@ pub fn devinetIoctl(op: u32, data: usize) !u32 {
         uif.SIOCGIFADDR => putAddr(sin, found.ip),
         uif.SIOCGIFBRDADDR => putAddr(sin, found.broadcast),
         uif.SIOCGIFNETMASK => putAddr(sin, @bitCast(found.mask)),
-        uif.SIOCSIFBRDADDR => found.broadcast = in_addr,
+        uif.SIOCSIFBRDADDR => try setBroadcast(net_dev, found, in_addr),
         else => return kernel.errors.PosixError.ENOTTY,
     }
     return 0;
