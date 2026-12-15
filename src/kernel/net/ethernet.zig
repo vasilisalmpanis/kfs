@@ -54,6 +54,20 @@ pub fn receive(netbuf: *krn.net.Netbuf) !void {
     }
 }
 
+pub fn loopback(pkt: *krn.net.Netbuf, eth_type: u16) void {
+    pkt.push(ETH_HEADER_LEN) catch {
+        pkt.release();
+        return;
+    };
+    const eth_header = pkt.getPtr(EthernetHeader) catch {
+        pkt.release();
+        return;
+    };
+    eth_header.setHeader(pkt.dev.dev_addr, pkt.dev.broadcast, eth_type);
+    pkt.pos = 0;
+    krn.net.netbuf.enqueue(pkt);
+}
+
 pub fn output(pkt: *krn.net.Netbuf, dst: [ETH_ADDR_LEN]u8, eth_type: u16) !void {
     pkt.push(ETH_HEADER_LEN) catch |err| {
         pkt.release();
