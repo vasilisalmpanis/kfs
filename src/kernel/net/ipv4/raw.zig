@@ -71,6 +71,10 @@ fn connect(
     if (addrlen < @sizeOf(krn.socket.sockaddr_in))
         return krn.errors.PosixError.EFAULT;
     const addr_in: *krn.socket.sockaddr_in = @ptrCast(@alignCast(addr));
+    const hop = routing.lookup(addr_in.addr) orelse
+        return krn.errors.PosixError.ENETUNREACH;
+    if (hop.broadcast and !base.broadcast)
+        return krn.errors.PosixError.EACCES;
     base.lock.lock();
     defer base.lock.unlock();
 
@@ -99,6 +103,8 @@ fn sendmsg(
         return krn.errors.PosixError.EAFNOSUPPORT;
     const next_hop = routing.lookup(daddr_in.addr) orelse
         return krn.errors.PosixError.EHOSTUNREACH;
+    if (next_hop.broadcast and !base.broadcast)
+        return krn.errors.PosixError.EACCES;
     const saddr = devinet.selectAddr(next_hop.dev, next_hop.daddr) orelse
         return krn.errors.PosixError.EADDRNOTAVAIL;
     const ip_len = krn.net.ipv4.IP_HEADER_LEN_IHL5 + payload_len;

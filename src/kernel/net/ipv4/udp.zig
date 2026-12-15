@@ -194,6 +194,8 @@ fn connect(
 
     const hop = routing.lookup(addr_in.addr) orelse
         return krn.errors.PosixError.ENETUNREACH;
+    if (hop.broadcast and !base.broadcast)
+        return krn.errors.PosixError.EACCES;
     _ = devinet.selectAddr(hop.dev, addr_in.addr) orelse
         return krn.errors.PosixError.EADDRNOTAVAIL;
 
@@ -254,6 +256,8 @@ fn sendmsg(
 
     const next_hop = routing.lookup(dst_addr) orelse
         return krn.errors.PosixError.EHOSTUNREACH;
+    if (next_hop.broadcast and !base.broadcast)
+        return krn.errors.PosixError.EACCES;
     const saddr = if (local_addr != 0) local_addr else @as(u32, @bitCast(
         devinet.selectAddr(next_hop.dev, dst_addr) orelse
             return krn.errors.PosixError.EADDRNOTAVAIL,
@@ -350,10 +354,10 @@ fn bind(base: *krn.socket.Socket, addr: *anyopaque, addrlen: u32) !void {
     const addr_in: *krn.socket.sockaddr_in = @ptrCast(@alignCast(addr));
     if (addr_in.family != krn.socket.AF_INET)
         return krn.errors.PosixError.EAFNOSUPPORT;
-    if (addr_in.addr != 0) {
+    if (addr_in.addr != 0 and addr_in.addr != 0xFFFF_FFFF) {
         const hop = routing.lookup(addr_in.addr) orelse
             return krn.errors.PosixError.EADDRNOTAVAIL;
-        if (!hop.local)
+        if (!hop.local and !hop.broadcast)
             return krn.errors.PosixError.EADDRNOTAVAIL;
     }
 
