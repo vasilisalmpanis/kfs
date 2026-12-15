@@ -74,13 +74,17 @@ fn sendRequest(
     );
 }
 
-/// Sends the IP packet at netbuf.pos to target. If target is not
+/// Sends the IP packet at netbuf.pos to hop.daddr. If it is not
 /// resolved yet an ARP request is sent and the packet is queued
 /// on the neighbor to be sent when the reply arrives.
-pub fn output(netbuf: *krn.net.Netbuf, target: [4]u8) !void {
+/// Broadcasts go to the device broadcast address without ARP.
+pub fn output(netbuf: *krn.net.Netbuf, hop: *const krn.net.ipv4.route.Hop) !void {
     const dev = netbuf.dev;
+    const target: [4]u8 = @bitCast(hop.daddr);
     var mac_addr: [6]u8 = @splat(0);
-    if (netbuf.dev.flags & (krn.net.intf.IFF_LOOPBACK | krn.net.intf.IFF_NOARP) == 0) {
+    if (hop.broadcast) {
+        mac_addr = dev.broadcast;
+    } else if (dev.flags & (krn.net.intf.IFF_LOOPBACK | krn.net.intf.IFF_NOARP) == 0) {
         const neigh = lookup(dev, target) orelse {
             const new_neigh = put(
                 netbuf.dev,
