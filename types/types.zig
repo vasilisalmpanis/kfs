@@ -1362,6 +1362,7 @@ pub const kernel = struct {
                     dev : *kernel.net.dev.NetDevice,
                     daddr : u32,
                     local : bool,
+                    broadcast : bool,
                 };
 
             };

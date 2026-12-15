@@ -155,10 +155,11 @@ pub fn add(
 }
 
 pub const Hop = struct {
-    intf:   *krn.net.dev.NetDevice,
-    dev:    *krn.net.dev.NetDevice,
-    daddr:  u32,
-    local:  bool,
+    intf:       *krn.net.dev.NetDevice,
+    dev:        *krn.net.dev.NetDevice,
+    daddr:      u32,
+    local:      bool,
+    broadcast:  bool,
 };
 
 pub fn lookup(daddr: u32) ?Hop {
@@ -167,11 +168,14 @@ pub fn lookup(daddr: u32) ?Hop {
 
     const rt = bestMatch(daddr, null, false) orelse
         return null;
+
+    const broadcast = rt.flags & RTF_BROADCAST != 0 or daddr == 0xFFFF_FFFF;
     var hop = Hop{
         .intf = rt.dev,
         .dev = rt.dev,
-        .daddr = if (rt.flags & RTF_GATEWAY != 0) rt.gateway else daddr,
+        .daddr = if (rt.flags & RTF_GATEWAY != 0 and !broadcast) rt.gateway else daddr,
         .local = rt.flags & RTF_LOCAL != 0,
+        .broadcast = broadcast,
     };
     if (hop.local)
         hop.intf = krn.net.dev.loopback_dev orelse
