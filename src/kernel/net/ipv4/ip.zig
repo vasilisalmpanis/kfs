@@ -336,6 +336,7 @@ const FragmentValue = struct {
         const _fragments = self.fragments orelse
             @panic("Full fragment but missing list?");
 
+        self.total_len = 0;
         var it = _fragments.lst.iterator();
         while (it.next()) |node| {
             const cur_pkt = node.curr.entry(krn.net.Netbuf, "lst");
@@ -398,7 +399,6 @@ const FragmentValue = struct {
         return head;
     }
 
-    // TODO: fix sorting - now broken
     fn addFragment(
         self: *FragmentValue,
         pkt: *krn.net.Netbuf,
@@ -406,36 +406,44 @@ const FragmentValue = struct {
         const new_ip_hdr = try pkt.getIpHeader();
         const new_frag_offset = new_ip_hdr.getFragOffset();
         const new_flags = new_ip_hdr.getFlags();
+        const new_len = new_ip_hdr.totalLen() - new_ip_hdr.headerLen();
+        const new_end = new_frag_offset + new_len;
+
+        if (new_len == 0 or new_end + new_ip_hdr.headerLen() > 0xFFFF)
+            return krn.errors.PosixError.EINVAL;
+
+        if (self.fragments) |head| {
+            var next: ?*krn.net.Netbuf = null;
+            var it = head.lst.iterator();
+            while (it.next()) |node| {
+                const cur_pkt = node.curr.entry(krn.net.Netbuf, "lst");
+                const cur_ip_hdr = try cur_pkt.getIpHeader();
+                const cur_offset = cur_ip_hdr.getFragOffset();
+                const cur_end = cur_offset + cur_ip_hdr.totalLen() - cur_ip_hdr.headerLen();
+                const is_before = new_frag_offset < cur_offset;
+                if (new_frag_offset < cur_end and cur_offset < new_end)
+                    return krn.errors.PosixError.EINVAL;
+                const before_flags = if (is_before)
+                    new_flags else cur_ip_hdr.getFlags();
+                if (!(before_flags.MF))
+                    return krn.errors.PosixError.EINVAL;
+                if (is_before) {
+                    next = cur_pkt;
+                    break;
+                }
+            }
+            (next orelse head).lst.addTail(&pkt.lst);
+            if (next == head)
+                self.fragments = pkt;
+        } else {
+            self.fragments = pkt;
+        }
 
         if (!new_flags.MF) {
             self.last_frag = true;
         }
         if (new_frag_offset == 0) {
             self.zero_frag = true;
-        }
-
-        if (self.fragments) |head| {
-            var cur_ip_hdr = try head.getIpHeader();
-            var cur_frag_offset = cur_ip_hdr.getFragOffset();
-            if (new_frag_offset < cur_frag_offset) {
-                head.lst.addTail(&pkt.lst);
-                self.fragments = pkt;
-            } else {
-                var it = head.lst.iterator();
-                while (it.next()) |node| {
-                    const cur_pkt = node.curr.entry(krn.net.Netbuf, "lst");
-                    cur_ip_hdr = try cur_pkt.getIpHeader();
-                    cur_frag_offset = cur_ip_hdr.getFragOffset();
-                    if (new_frag_offset < cur_frag_offset) {
-                        cur_pkt.lst.addTail(&pkt.lst);
-                        return;
-                    }
-                }
-                head.lst.addTail(&pkt.lst);
-            }
-        } else {
-            self.fragments = pkt;
-            return;
         }
     }
 };
