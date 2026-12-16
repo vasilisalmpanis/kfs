@@ -1300,6 +1300,14 @@ pub const kernel = struct {
                     remote_addr : u32= 0,
                     remote_port : u16= 0,
                     connected : bool= false,
+                    tcp_state : kernel.net.ipv4.tcp.TCPState,
+                    snd_nxt : u32,
+                    snd_una : u32,
+                    snd_wnd : u32,
+                    iss : u32,
+                    rcv_nxt : u32,
+                    rcv_wnd : u32,
+                    irs : u32,
                 };
 
             };
@@ -1308,6 +1316,27 @@ pub const kernel = struct {
             };
 
             pub const udp = struct {
+            };
+
+            pub const tcp = struct {
+                pub const TCPState = enum(u16) {
+                    ESTABLISHED = 0,
+                    SYN_SENT = 1,
+                    SYN_RECV = 2,
+                    FIN_WAIT1 = 3,
+                    FIN_WAIT2 = 4,
+                    TIME_WAIT = 5,
+                    CLOSE = 6,
+                    CLOSE_WAIT = 7,
+                    LAST_ACK = 8,
+                    LISTEN = 9,
+                    CLOSING = 10,
+                    NEW_SYN_RECV = 11,
+                    BOUND_INACTIVE = 12,
+                    MAX_STATES = 13,
+                };
+
+
             };
 
             pub const ip = struct {

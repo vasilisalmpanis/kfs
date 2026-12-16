@@ -6,6 +6,7 @@ const std = @import("std");
 const routing = @import("route.zig");
 const raw = @import("raw.zig");
 const udp = @import("udp.zig");
+const tcp = @import("tcp.zig");
 
 const devinet = @import("./dev.zig");
 pub const IPv4Dev = devinet.IPv4Dev;
@@ -18,6 +19,17 @@ pub const IPv4Socket = struct {
     remote_addr:    u32 = 0,
     remote_port:    u16 = 0,
     connected:      bool = false,
+
+    // TCP internal
+    tcp_state:      tcp.TCPState = .CLOSE,
+    snd_nxt:        u32,
+    snd_una:        u32,
+    snd_wnd:        u32,
+    iss:            u32,
+
+    rcv_nxt:        u32,
+    rcv_wnd:        u32,
+    irs:            u32,
 
     pub fn setup(
         self: *IPv4Socket,
@@ -32,6 +44,14 @@ pub const IPv4Socket = struct {
         self.remote_addr = 0;
         self.remote_port = 0;
         self.connected = false;
+        self.tcp_state = .CLOSE;
+        self.snd_nxt = 0;
+        self.snd_una = 0;
+        self.snd_wnd = 0;
+        self.iss = 0;
+        self.rcv_nxt = 0;
+        self.rcv_wnd = 0;
+        self.irs = 0;
     }
 };
 
@@ -60,7 +80,17 @@ fn inet_create(socket_type: u16, protocol: u8) !*krn.socket.Socket {
             socket.sock.protocol = krn.net.ipv4.IPPROTO_UDP;
             socket.sock.ops = &udp.inet_udp_ops;
         },
+        krn.socket.SOCK_STREAM => {
+            if (
+                protocol != krn.net.ipv4.IPPROTO_TCP
+                and protocol != krn.net.ipv4.IPPROTO_IP
+            )
+                return krn.errors.PosixError.EINVAL;
+            socket.sock.protocol = krn.net.ipv4.IPPROTO_TCP;
+            socket.sock.ops = &tcp.inet_tcp_ops;
+        },
         else => {
+            return krn.errors.PosixError.EAFNOSUPPORT;
             // TODO: other types
         },
     }

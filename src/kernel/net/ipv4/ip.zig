@@ -3,6 +3,7 @@ const in = @import("main.zig");
 const krn = @import("../../main.zig");
 const icmp = @import("icmp.zig");
 const udp = @import("udp.zig");
+const tcp = @import("tcp.zig");
 
 pub const IP_DF: u16 = 0x4000; // Don't fragment
                                //
@@ -619,6 +620,7 @@ pub fn receive(pkt: *krn.net.Netbuf) !void {
             );
         },
         in.IPPROTO_UDP     => try udp.receive(full_pkt, full_ip_h),
+        in.IPPROTO_TCP     => try tcp.receive(full_pkt, full_ip_h),
         else               => {
             krn.logger.INFO(
                 "ip.receive(): TODO: implement ip protocol {d}",
