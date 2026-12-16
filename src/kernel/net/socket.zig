@@ -90,6 +90,8 @@ pub const SOL_SCTP      : u32 = 132;
 pub const SOL_UDPLITE   : u32 = 136;
 pub const SOL_RAW       : u32 = 255;
 
+pub const SO_BROADCAST  : i32 = 6;
+
 
 pub const ProtocolFamily = struct {
     create: * const fn (socket_type: u16, protocol: u8) anyerror!*Socket
@@ -194,6 +196,7 @@ pub const Socket = struct {
     rw_queue: krn.wq.WaitQueueHead = krn.wq.WaitQueueHead.init(),
     file: *krn.fs.File,
     ops: * const ProtocolOps,
+    broadcast: bool = false,
 
     pub fn setup(
         self: *Socket,
@@ -208,6 +211,34 @@ pub const Socket = struct {
         self.lock = krn.Spinlock.init();
         self.rw_queue.setup();
         self.pkt_list = null;
+        self.broadcast = false;
+    }
+
+    pub fn setOpt(self: *Socket, optname: i32, optval: ?*anyopaque, optlen: i32) !void {
+        switch (optname) {
+            SO_BROADCAST => {
+                if (optlen < @sizeOf(i32))
+                    return krn.errors.PosixError.EINVAL;
+                const val = optval orelse
+                    return krn.errors.PosixError.EFAULT;
+                const in: *align(1) const i32 = @ptrCast(val);
+                self.broadcast = in.* != 0;
+            },
+            else => krn.logger.WARN("setsockopt SOL_SOCKET optname {d} not impl!", .{optname}),
+        }
+    }
+
+    pub fn getOpt(self: *Socket, optname: i32, optval: *anyopaque, optlen: *i32) !void {
+        switch (optname) {
+            SO_BROADCAST => {
+                if (optlen.* < @sizeOf(i32))
+                    return krn.errors.PosixError.EINVAL;
+                const out: *align(1) i32 = @ptrCast(optval);
+                out.* = @intFromBool(self.broadcast);
+                optlen.* = @sizeOf(i32);
+            },
+            else => krn.logger.WARN("getsockopt SOL_SOCKET optname {d} not impl!", .{optname}),
+        }
     }
 
     pub fn enqueue(self: *Socket, pkt: *krn.net.Netbuf) void {

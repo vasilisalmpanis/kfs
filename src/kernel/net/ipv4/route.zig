@@ -34,6 +34,7 @@ pub const RTF_UP        : u32 = 0x0001;
 pub const RTF_GATEWAY   : u32 = 0x0002;
 pub const RTF_HOST      : u32 = 0x0004;
 pub const RTF_REJECT    : u32 = 0x0200;
+pub const RTF_BROADCAST : u32 = 0x4000_0000;
 pub const RTF_LOCAL     : u32 = 0x8000_0000;
 
 /// include/uapi/linux/route.h comes from userspace
@@ -154,10 +155,11 @@ pub fn add(
 }
 
 pub const Hop = struct {
-    intf:   *krn.net.dev.NetDevice,
-    dev:    *krn.net.dev.NetDevice,
-    daddr:  u32,
-    local:  bool,
+    intf:       *krn.net.dev.NetDevice,
+    dev:        *krn.net.dev.NetDevice,
+    daddr:      u32,
+    local:      bool,
+    broadcast:  bool,
 };
 
 pub fn lookup(daddr: u32) ?Hop {
@@ -166,11 +168,14 @@ pub fn lookup(daddr: u32) ?Hop {
 
     const rt = bestMatch(daddr, null, false) orelse
         return null;
+
+    const broadcast = rt.flags & RTF_BROADCAST != 0 or daddr == 0xFFFF_FFFF;
     var hop = Hop{
         .intf = rt.dev,
         .dev = rt.dev,
-        .daddr = if (rt.flags & RTF_GATEWAY != 0) rt.gateway else daddr,
+        .daddr = if (rt.flags & RTF_GATEWAY != 0 and !broadcast) rt.gateway else daddr,
         .local = rt.flags & RTF_LOCAL != 0,
+        .broadcast = broadcast,
     };
     if (hop.local)
         hop.intf = krn.net.dev.loopback_dev orelse

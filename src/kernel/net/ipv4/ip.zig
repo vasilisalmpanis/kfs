@@ -146,6 +146,12 @@ fn calculateFragments(pkt: *krn.net.Netbuf) !FragmentMetadata {
     return m;
 }
 
+fn loopBroadcast(pkt: *krn.net.Netbuf) void {
+    const copy = pkt.clone() orelse
+        return;
+    krn.net.ethernet.loopback(copy, krn.net.ethernet.ETH_P_IP);
+}
+
 fn outputFragmented(
     fragment_metadata: FragmentMetadata,
     l4_len: u16,
@@ -199,7 +205,9 @@ fn outputFragmented(
         fragment_offset += new_l4_len;
 
         dispatched = true;
-        krn.net.arp.output(new_pkt, @bitCast(next_hop.daddr)) catch {
+        if (next_hop.broadcast)
+            loopBroadcast(new_pkt);
+        krn.net.arp.output(new_pkt, next_hop) catch {
             return krn.errors.PosixError.EHOSTUNREACH;
         };
     }
@@ -248,7 +256,9 @@ pub fn output(
             l4_len,
             nextId()
         );
-        krn.net.arp.output(pkt, @bitCast(next_hop.daddr)) catch {
+        if (next_hop.broadcast)
+            loopBroadcast(pkt);
+        krn.net.arp.output(pkt, next_hop) catch {
             return krn.errors.PosixError.EHOSTUNREACH;
         };
     } else {
@@ -554,14 +564,23 @@ pub fn receive(pkt: *krn.net.Netbuf) !void {
         return;
     }
 
-    const rt = krn.net.ipv4.route.lookup(ip_h.daddr) orelse {
-        pkt.release();
-        return;
-    };
-    if (!rt.local) {
-        pkt.release();
-        return;
+    // https://www.rfc-editor.org/info/rfc919/#section-7
+    // 255.255.255.255 means all hosts on this network compared
+    // to direct broadcast like 192.168.1.255 for subnet 192.168.1.0
+    // with mask 255.255.255.0
+    var bcast = ip_h.daddr == 0xFFFF_FFFF;
+    if (!bcast) {
+        const rt = krn.net.ipv4.route.lookup(ip_h.daddr) orelse {
+            pkt.release();
+            return;
+        };
+        if (!rt.local and !(rt.broadcast and rt.dev == pkt.dev)) {
+            pkt.release();
+            return;
+        }
+        bcast = rt.broadcast;
     }
+
     const source: [4]u8 = @bitCast(ip_h.saddr);
 
     const from_lo: bool = pkt.dev.flags & krn.net.intf.IFF_LOOPBACK != 0;
@@ -569,8 +588,8 @@ pub fn receive(pkt: *krn.net.Netbuf) !void {
         source[0] == 0
         or (source[0] == 127 and !from_lo)
         or source[0] >= 224
-        // TODO: check for martians from broadcast addresses
-        // or std.mem.eql(u8, &source, &our_ip.broadcast)
+        or ip_h.saddr == 0xFFFF_FFFF
+        or (if (krn.net.ipv4.route.lookup(ip_h.saddr)) |h| h.broadcast else false)
     ) {
         krn.logger.INFO(
             "ip.receive(): not correct or local ip: {any}",
@@ -592,7 +611,13 @@ pub fn receive(pkt: *krn.net.Netbuf) !void {
     ));
 
     switch (full_ip_h.protocol) {
-        in.IPPROTO_ICMP    => try icmp.receive(full_pkt, full_ip_h),
+        in.IPPROTO_ICMP    => {
+            try icmp.receive(
+                full_pkt,
+                full_ip_h,
+                bcast
+            );
+        },
         in.IPPROTO_UDP     => try udp.receive(full_pkt, full_ip_h),
         else               => {
             krn.logger.INFO(

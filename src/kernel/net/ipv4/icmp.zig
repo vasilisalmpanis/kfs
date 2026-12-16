@@ -94,14 +94,23 @@ pub fn output(pkt: *krn.net.Netbuf, ip_hdr: *ip.IpHeader) !void {
 
 }
 
-pub fn receive(pkt: *krn.net.Netbuf, ip_hdr: *ip.IpHeader) !void {
+pub fn receive(pkt: *krn.net.Netbuf, ip_hdr: *ip.IpHeader, broadcast: bool) !void {
     const icmp_len = ip_hdr.totalLen() - ip_hdr.headerLen();
     const icmp_h = pkt.getPtr(IcmpEchoHeader) catch {
         pkt.release();
         return;
     };
     switch (icmp_h.message_type) {
-        ICMP_ECHO => try output(pkt, ip_hdr),
+        ICMP_ECHO => {
+            if (broadcast) {
+                const addr = krn.net.ipv4.dev.selectAddr(pkt.dev, ip_hdr.saddr) orelse {
+                    pkt.release();
+                    return;
+                };
+                ip_hdr.daddr = @bitCast(addr);
+            }
+            try output(pkt, ip_hdr);
+        },
         else => {
             pkt.pull(@sizeOf(IcmpEchoHeader)) catch |err| {
                 pkt.release();
