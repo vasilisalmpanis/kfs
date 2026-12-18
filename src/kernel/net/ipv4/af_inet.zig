@@ -21,11 +21,13 @@ pub const IPv4Socket = struct {
     connected:      bool = false,
 
     // TCP internal
+    con_wq:         krn.wq.WaitQueueHead = krn.wq.WaitQueueHead.init(),
     tcp_state:      tcp.TCPState = .CLOSE,
     snd_nxt:        u32,
     snd_una:        u32,
     snd_wnd:        u32,
     iss:            u32,
+    mss:            u32 = 536,
 
     rcv_nxt:        u32,
     rcv_wnd:        u32,
@@ -52,6 +54,37 @@ pub const IPv4Socket = struct {
         self.rcv_nxt = 0;
         self.rcv_wnd = 0;
         self.irs = 0;
+        self.mss = 536;
+        self.con_wq = krn.wq.WaitQueueHead.init();
+        self.con_wq.setup();
+    }
+
+    pub fn waitConnected(self: *IPv4Socket) !void {
+        const base = &self.sock;
+        base.lock.lock();
+        const init_time = krn.currentMs();
+        const timeout_ms: u32 = 127_000;
+        var remaining_ms: u32 = timeout_ms;
+        while (self.tcp_state == .SYN_SENT) {
+            var wq_node = krn.wq.WaitQueueNode.init(krn.task.current());
+            wq_node.setup();
+            self.con_wq.addToQueue(&wq_node);
+            base.lock.unlock();
+            self.con_wq.waitIfInQueue(&wq_node, true, remaining_ms);
+            if (krn.task.current().hasPendingSignal())
+                return krn.errors.PosixError.ERESTARTSYS;
+            if (self.tcp_state == .ESTABLISHED)
+                return ;
+            if (self.tcp_state == .CLOSE)
+                return krn.errors.PosixError.ECONNREFUSED;
+            const curr_time = krn.currentMs();
+            const slept_ms = curr_time - init_time;
+            if (slept_ms >= timeout_ms)
+                return krn.errors.PosixError.ETIMEDOUT;
+            remaining_ms = timeout_ms - slept_ms;
+            base.lock.lock();
+        }
+        base.lock.unlock();
     }
 };
 
