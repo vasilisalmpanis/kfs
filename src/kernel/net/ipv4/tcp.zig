@@ -74,6 +74,10 @@ const TCPHeader = extern struct {
         return std.mem.bigToNative(u32, self.seq_num);
     }
 
+    pub fn getWindow(self: *TCPHeader) u16 {
+        return std.mem.bigToNative(u16, self.window);
+    }
+
     pub fn setSeq(self: *TCPHeader, seq_num: u32) void {
         self.seq_num = std.mem.bigToNative(u32, seq_num);
     }
@@ -143,6 +147,19 @@ const TCPHeader = extern struct {
             sum = (sum & 0xFFFF) + (sum >> 16);
         }
         return @truncate(~sum);
+    }
+
+    pub fn writeCsum(
+        self: *TCPHeader,
+        saddr: u32,
+        daddr: u32,
+        tcp_len: u16,
+    ) void {
+        self.checksum = 0;
+        self.checksum = std.mem.nativeToBig(
+            u16,
+            self.csum(saddr, daddr, tcp_len)
+        );
     }
 };
 
@@ -285,27 +302,20 @@ fn replySynAck(
     const daddr = ip_header.daddr;
     const saddr = ip_header.saddr;
     sock.irs = tcp_hdr.getSeq();
-    tcp_hdr.setSeq(sock.snd_una);
-    tcp_hdr.setAck(sock.irs + 1);
+    sock.rcv_nxt = sock.irs +% 1;
+    sock.snd_wnd = tcp_hdr.getWindow();
+    tcp_hdr.setSeq(sock.snd_nxt);
+    tcp_hdr.setAck(sock.rcv_nxt);
     tcp_hdr.setFlags(TCPFlags{
         .ACK = true
     });
-    tcp_hdr.checksum = 0;
     tcp_hdr.window = std.mem.nativeToBig(u16, 65000);
     tcp_hdr.src_port = std.mem.nativeToBig(u16, dst_port);
     tcp_hdr.dst_port = std.mem.nativeToBig(u16, src_port);
-    tcp_hdr.checksum = std.mem.nativeToBig(
-        u16,
-        tcp_hdr.csum(
-            daddr,
-            saddr,
-            tcp_len
-        )
-    );
+    tcp_hdr.writeCsum(daddr, saddr, tcp_len);
     const next_hop = krn.net.ipv4.route.lookup(saddr) orelse {
         return;
     };
-    sock.tcp_state = .ESTABLISHED;
     dispatched = true;
     try krn.net.ipv4.ip.output(
         pkt,
@@ -316,6 +326,10 @@ fn replySynAck(
         sock.ttl,
         true
     );
+    sock.tcp_state = .ESTABLISHED;
+    sock.sock.lock.lock();
+    sock.con_wq.wakeUpAll();
+    sock.sock.lock.unlock();
 }
 
 pub fn receive(
@@ -349,9 +363,11 @@ pub fn receive(
         @truncate(tcp_len)
     );
 
+    const flags = tcp_hdr.getFlags();
     switch (ip_sock.tcp_state) {
         .SYN_SENT => {
-            const flags = tcp_hdr.getFlags();
+            if (tcp_hdr.getAck() != ip_sock.snd_nxt)
+                return;
             if (!flags.SYN or !flags.ACK) {
                 return;
             }
@@ -363,6 +379,12 @@ pub fn receive(
                 ip_header,
                 @truncate(tcp_len)
             );
+        },
+        .ESTABLISHED => {
+            if (flags.ACK) {
+                ip_sock.snd_una = tcp_hdr.getAck();
+                ip_sock.snd_wnd = tcp_hdr.getWindow();
+            }
         },
         else => {},
     }
@@ -398,10 +420,12 @@ fn connect(
     }
 
     lock.lock();
-    defer lock.unlock();
     if (self.local_port == 0) {
+        errdefer lock.unlock();
         try bindLocked(self, saddr, 0);
     }
+    lock.unlock();
+
     self.remote_addr = addr_in.addr;
     self.remote_port = std.mem.bigToNative(u16, addr_in.port);
 
@@ -411,19 +435,18 @@ fn connect(
         return krn.errors.PosixError.ENOMEM;
     pkt.pos = pkt_len - TCP_HDR_LEN;
     const tcp_hdr = try pkt.getPtr(TCPHeader);
-    tcp_hdr.* = TCPHeader{};
-    tcp_hdr.src_port = std.mem.nativeToBig(u16,self.local_port);
-    tcp_hdr.dst_port = std.mem.nativeToBig(u16, self.remote_port);
+    tcp_hdr.* = TCPHeader.init(self.local_port, self.remote_port);
     tcp_hdr.flags = @bitCast(TCPFlags{
         .SYN = true,
     });
     tcp_hdr.setDataOffset(TCP_HDR_LEN / 4);
     tcp_hdr.window = std.mem.nativeToBig(u16, 0xFFFF - 1);
-    const csum = tcp_hdr.csum(saddr, self.remote_addr, TCP_HDR_LEN);
-    tcp_hdr.checksum = std.mem.bigToNative(u16, csum);
-    // TODO: checksum and other fields
+    tcp_hdr.setSeq(self.iss);
+    tcp_hdr.writeCsum(saddr, self.remote_addr, TCP_HDR_LEN);
 
     self.tcp_state = .SYN_SENT;
+    self.snd_una = self.iss;
+    self.snd_nxt = self.iss + 1;
     try krn.net.ipv4.ip.output(
         pkt, &hop,
         saddr,
@@ -432,8 +455,9 @@ fn connect(
         self.ttl,
         true
     );
-
-    // self.connected = true;
+    if (base.file.flags & krn.fs.file.O_NONBLOCK != 0)
+        return krn.errors.PosixError.EINPROGRESS;
+    try self.waitConnected();
 }
 
 fn sendmsg(
@@ -441,10 +465,20 @@ fn sendmsg(
     msg: *krn.socket.MsgHdr,
     flags: u32
 ) !usize {
-    _ = flags;
     const self: *krn.net.ipv4.af_inet.IPv4Socket = @fieldParentPtr(
         "sock", base
     );
+    if (self.tcp_state == .SYN_RECV or self.tcp_state == .SYN_SENT) {
+        if (
+            base.file.flags & krn.fs.file.O_NONBLOCK != 0
+            or flags & krn.socket.MSG_DONTWAIT != 0
+        )
+            return krn.errors.PosixError.EINPROGRESS;
+        try self.waitConnected();
+    }
+    if (self.tcp_state != .ESTABLISHED and self.tcp_state != .CLOSE_WAIT) {
+        return krn.errors.PosixError.EPIPE;
+    }
 
     const iovecs = try msg.iovecs();
     if (iovecs.len != 1)
@@ -470,11 +504,9 @@ fn sendmsg(
                 return krn.errors.PosixError.EAFNOSUPPORT;
             dst_addr = addr.addr;
             dst_port = std.mem.bigToNative(u16, addr.port);
-        } else if (self.connected) {
+        } else {
             dst_addr = self.remote_addr;
             dst_port = self.remote_port;
-        } else {
-            return krn.errors.PosixError.EDESTADDRREQ;
         }
         if (self.local_port == 0)
             try bindLocked(self, 0, 0);
@@ -489,7 +521,14 @@ fn sendmsg(
             return krn.errors.PosixError.EADDRNOTAVAIL,
     ));
 
-    const data_len = krn.net.ipv4.IP_HEADER_LEN_IHL5 + TCP_HDR_LEN + payload_len;
+    const headers_len = krn.net.ipv4.IP_HEADER_LEN_IHL5 + TCP_HDR_LEN;
+    const pkt_payload_len = @min(
+        next_hop.intf.mtu - headers_len,
+        self.mss,
+        payload_len
+    );
+
+    const data_len = pkt_payload_len + headers_len;
     const packet_size = krn.net.ethernet.ETH_HEADER_LEN + data_len;
     var dispatched = false;
     const netbuf = krn.net.Netbuf.new(
@@ -500,17 +539,26 @@ fn sendmsg(
     errdefer if (!dispatched) netbuf.release();
 
     // Write packet content
-    try netbuf.pull(packet_size - payload_len);
-    try netbuf.writeData(payload[0..payload_len]);
+    try netbuf.pull(packet_size - pkt_payload_len);
+    try netbuf.writeData(payload[0..pkt_payload_len]);
 
     // Add the L4 header
     try netbuf.push(TCP_HDR_LEN);
-    // const tcp_header = try netbuf.getPtr(TCPHeader);
-    // tcp_header.* = TCPHeader.init(
-    //     local_port,
-    //     dst_port,
-    //     @intCast(payload_len)
-    // );
+    const tcp_header = try netbuf.getPtr(TCPHeader);
+    tcp_header.* = TCPHeader.init(local_port, dst_port);
+    tcp_header.setDataOffset(TCP_HDR_LEN / 4);
+    tcp_header.setFlags(TCPFlags{
+        .ACK = true
+    });
+    tcp_header.setSeq(self.snd_nxt);
+    tcp_header.setAck(self.rcv_nxt);
+    tcp_header.window = std.mem.nativeToBig(u16, 0xFFFE);
+    self.snd_nxt +%= pkt_payload_len;
+    tcp_header.writeCsum(
+        saddr,
+        dst_addr,
+        @intCast(payload_len + TCP_HDR_LEN)
+    );
 
     dispatched = true;
     // Pass the netbuf down the stack to L3
@@ -524,7 +572,7 @@ fn sendmsg(
         false
     );
 
-    return payload_len;
+    return pkt_payload_len;
 }
 
 fn recvmsg(
