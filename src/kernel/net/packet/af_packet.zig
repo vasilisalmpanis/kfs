@@ -1,6 +1,13 @@
+// Documentation about how AF_PACKET works:
+// https://man7.org/linux/man-pages/man7/packet.7.html
 const std = @import("std");
 const kernel = @import("../../main.zig");
 const MsgHdr = kernel.socket.MsgHdr;
+
+pub const PACKET_HOST: u8        = 0;
+pub const PACKET_BROADCAST: u8   = 1;
+pub const PACKET_OTHERHOST: u8   = 3;
+pub const PACKET_OUTGOING: u8    = 4;
 
 var sockets: ?*kernel.socket.Socket = null;
 var lock = kernel.Mutex.init();
@@ -159,10 +166,38 @@ pub const PacketSocket = struct {
         msg: *MsgHdr,
         flags: u32
     ) !usize {
-        _ = base;
-        _ = msg;
-        _ = flags;
-        return kernel.errors.PosixError.ENOSYS;
+        _ = try msg.iovecs();
+        const pkt = try base.recvPacket(flags);
+        defer pkt.release();
+
+        const hdr = try pkt.getEthernetHeader();
+        const dev = pkt.dev;
+
+        var sll = kernel.socket.sockaddr_ll{
+            .protocol = hdr.eth_type,
+            .ifindex = @bitCast(dev.ifindex),
+            .hatype = kernel.net.intf.ARPHRD_ETHER,
+            .pkttype = pktType(dev, &hdr.dest_mac),
+            .halen = kernel.net.ethernet.ETH_ADDR_LEN,
+            .addr = @splat(0),
+        };
+        @memcpy(sll.addr[0..kernel.net.ethernet.ETH_ADDR_LEN], &hdr.src_mac);
+        msg.putName(std.mem.asBytes(&sll));
+
+        return try msg.recvDatagram(
+            pkt.data[kernel.net.ethernet.ETH_HEADER_LEN..], flags
+        );
+    }
+
+    fn pktType(
+        dev: *kernel.net.dev.NetDevice,
+        dest: *const [kernel.net.ethernet.ETH_ADDR_LEN]u8
+    ) u8 {
+        if (std.mem.eql(u8, dest, &dev.broadcast))
+            return PACKET_BROADCAST;
+        if (std.mem.eql(u8, dest, &dev.dev_addr))
+            return PACKET_HOST;
+        return PACKET_OTHERHOST;
     }
 
     fn sendmsg(
