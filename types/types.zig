@@ -2074,6 +2074,9 @@ pub const kernel = struct {
         pub const affinity = struct {
         };
 
+        pub const flock = struct {
+        };
+
     };
 
 

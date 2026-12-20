@@ -865,7 +865,11 @@ pub const Ext2Inode = struct {
             const ino_ext2 = _d.inode.getImpl(Ext2Inode, "base");
             if (_d.inode.mode.isDir() and !ino_ext2.isEmptyDir())
                 return kernel.errors.PosixError.ENOTEMPTY;
-            if (_d.ref.getValue() > old.tree.childrenCount() + 1)
+            // TODO: Fix our dentry model. Remove the pointer from
+            // the cache and when dropping just free the memory. When
+            // moving to another name, keep the same dentry so running
+            // processes don't break, reparent and change the name.
+            if (_d.ref.getValue() > old.tree.childrenCount() + 2)
                 return kernel.errors.PosixError.EBUSY;
             ino_ext2.base.links -= 1;
             ino_ext2.data.i_links_count -= 1;

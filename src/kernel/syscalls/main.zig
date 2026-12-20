@@ -54,3 +54,4 @@ pub const epoll = @import("epoll.zig");
 pub const rlimit = @import("rlimit.zig");
 pub const random = @import("random.zig");
 pub const affinity = @import("affinity.zig");
+pub const flock = @import("flock.zig");
