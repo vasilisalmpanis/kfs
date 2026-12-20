@@ -1391,6 +1391,13 @@ pub const kernel = struct {
 
         };
 
+        pub const packet = struct {
+            pub const PacketSocket = struct {
+                sock : kernel.socket.Socket,
+            };
+
+        };
+
         pub const intf = struct {
             pub const Ifmap = extern struct {
                 mem_start : u32,
