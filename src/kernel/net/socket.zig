@@ -89,6 +89,7 @@ pub const SOL_ICMPV6    : u32 = 58;
 pub const SOL_SCTP      : u32 = 132;
 pub const SOL_UDPLITE   : u32 = 136;
 pub const SOL_RAW       : u32 = 255;
+pub const SOL_PACKET    : u32 = 263;
 
 pub const SO_BROADCAST  : i32 = 6;
 

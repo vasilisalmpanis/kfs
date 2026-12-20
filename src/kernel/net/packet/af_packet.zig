@@ -190,11 +190,12 @@ pub const PacketSocket = struct {
         optlen: i32
     ) !void {
         _ = base;
-        _ = level;
-        _ = optname;
         _ = optval;
         _ = optlen;
-        return kernel.errors.PosixError.ENOSYS;
+        if (level != kernel.socket.SOL_PACKET)
+            return kernel.errors.PosixError.ENOPROTOOPT;
+        kernel.logger.WARN("packet setopt optname {d} not impl!", .{optname});
+        return kernel.errors.PosixError.ENOPROTOOPT;
     }
 
 };
