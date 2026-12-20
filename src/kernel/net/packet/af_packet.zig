@@ -27,6 +27,32 @@ fn del(sock: *kernel.socket.Socket) void {
     sock.list.del();
 }
 
+fn packetRcv(self: *PacketSocket, pkt: *kernel.net.Netbuf, eth_type: u16) void {
+    const eth_p_all = std.mem.nativeToBig(u16, kernel.net.ethernet.ETH_P_ALL);
+    if (self.protocol == 0)
+        return;
+    if (self.protocol != eth_p_all and self.protocol != eth_type)
+        return;
+    if (self.ifindex != 0 and self.ifindex != pkt.dev.ifindex)
+        return;
+    const clone = pkt.clone() orelse
+        return;
+    self.sock.enqueue(clone);
+}
+
+pub fn deliver(pkt: *kernel.net.Netbuf, eth_type: u16) void {
+    lock.lock();
+    defer lock.unlock();
+
+    const head = sockets orelse
+        return;
+    var it = head.list.iterator();
+    while (it.next()) |node| {
+        const sock = node.curr.entry(kernel.socket.Socket, "list");
+        packetRcv(@fieldParentPtr("sock", sock), pkt, eth_type);
+    }
+}
+
 const packet_family = kernel.socket.ProtocolFamily {
     .create = packet_create,
 };
