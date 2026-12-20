@@ -358,7 +358,8 @@ const UnixSocket = struct {
         const un_remote: *UnixSocket = UnixSocket.parent(remote);
 
         remote.lock.lock();
-        defer remote.lock.unlock();
+        var locked = true;
+        defer if (locked) remote.lock.unlock();
         while (un_remote.rb.isFull()) {
             if (base.file.flags & kernel.fs.file.O_NONBLOCK != 0)
                 return kernel.errors.PosixError.EAGAIN;
@@ -375,7 +376,7 @@ const UnixSocket = struct {
             }
 
             if (un_sock.conn == null) {
-                remote.lock.lock();
+                locked = false;
                 return kernel.errors.PosixError.ENOTCONN;
             }
 
