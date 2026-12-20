@@ -1,6 +1,31 @@
 const kernel = @import("../../main.zig");
 const MsgHdr = kernel.socket.MsgHdr;
 
+var sockets: ?*kernel.socket.Socket = null;
+var lock = kernel.Mutex.init();
+
+fn add(sock: *kernel.socket.Socket) void {
+    if (sockets) |head| {
+        head.list.addTail(&sock.list);
+    } else {
+        sockets = sock;
+    }
+}
+
+fn isRegistered(sock: *kernel.socket.Socket) bool {
+    return sockets == sock or !sock.list.isEmpty();
+}
+
+fn del(sock: *kernel.socket.Socket) void {
+    if (sockets == sock) {
+        sockets = if (sock.list.isEmpty())
+            null
+        else
+            sock.list.next.?.entry(kernel.socket.Socket, "list");
+    }
+    sock.list.del();
+}
+
 const packet_family = kernel.socket.ProtocolFamily {
     .create = packet_create,
 };
@@ -17,11 +42,15 @@ const packet_protocol_ops = kernel.socket.ProtocolOps{
     .poll           = PacketSocket.poll,
     .socketpair     = PacketSocket.socketpair,
     .release        = PacketSocket.release,
-    .setopt         = undefined,
+    .setopt         = PacketSocket.setopt,
 };
 
 pub const PacketSocket = struct {
     sock: kernel.socket.Socket,
+    // 0 means any device
+    ifindex: u32 = 0,
+    // big endian ETH_P_*, 0 means none
+    protocol: u16 = 0,
 
     fn ioctl(
         base: *kernel.socket.Socket,
@@ -50,10 +79,27 @@ pub const PacketSocket = struct {
         addr: *anyopaque,
         addrlen: u32
     ) !void {
-        _ = base;
-        _ = addr;
-        _ = addrlen;
-        return kernel.errors.PosixError.ENOSYS;
+        const self: *PacketSocket = @fieldParentPtr("sock", base);
+        if (addrlen < @sizeOf(kernel.socket.sockaddr_ll))
+            return kernel.errors.PosixError.EINVAL;
+        const sll: *align(1) const kernel.socket.sockaddr_ll = @ptrCast(addr);
+        if (sll.family != kernel.socket.AF_PACKET)
+            return kernel.errors.PosixError.EINVAL;
+
+        var ifindex: u32 = 0;
+        if (sll.ifindex != 0) {
+            const dev = kernel.net.dev.getByIndex(@bitCast(sll.ifindex)) orelse
+                return kernel.errors.PosixError.ENODEV;
+            ifindex = dev.ifindex;
+        }
+
+        lock.lock();
+        defer lock.unlock();
+        self.ifindex = ifindex;
+        if (sll.protocol != 0)
+            self.protocol = sll.protocol;
+        if (!isRegistered(base))
+            add(base);
     }
 
     fn listen(
@@ -124,7 +170,16 @@ pub const PacketSocket = struct {
     }
 
     fn release(base: *kernel.socket.Socket) !void {
-        return kernel.mm.kfree(base);
+        const self: *PacketSocket = @fieldParentPtr("sock", base);
+        lock.lock();
+        if (isRegistered(base))
+            del(base);
+        lock.unlock();
+        if (base.pkt_list) |head| {
+            base.pkt_list = null;
+            head.freePackets();
+        }
+        kernel.mm.kfree(self);
     }
 
     fn setopt(
@@ -150,6 +205,8 @@ fn packet_create(socket_type: u16, protocol: u8) !*kernel.socket.Socket {
     const socket = kernel.mm.kmalloc(PacketSocket) orelse
         return kernel.errors.PosixError.ENOMEM;
     socket.sock.setup(kernel.socket.AF_PACKET, socket_type, protocol);
+    socket.ifindex = 0;
+    socket.protocol = protocol;
     kernel.logger.INFO("af packet called with socket type {any}, protocol {any}\n", .{socket.sock.socket_type, socket.sock.protocol});
     socket.sock.ops = &packet_protocol_ops;
     return &socket.sock;

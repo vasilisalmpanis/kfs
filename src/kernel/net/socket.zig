@@ -111,6 +111,16 @@ pub const sockaddr_in = extern struct {
     zero: [8]u8 = @splat(0),
 };
 
+pub const sockaddr_ll = extern struct {
+    family: u16 = AF_PACKET,
+    protocol: u16, // big endian
+    ifindex: i32,
+    hatype: u16,
+    pkttype: u8,
+    halen: u8,
+    addr: [8]u8,
+};
+
 pub const UIO_MAXIOV: usize = 1024;
 
 // https://elixir.bootlin.com/linux/v7.3.1/source/include/linux/socket.h#L97
