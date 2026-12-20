@@ -1,3 +1,4 @@
+const std = @import("std");
 const kernel = @import("../../main.zig");
 const MsgHdr = kernel.socket.MsgHdr;
 
@@ -143,10 +144,56 @@ pub const PacketSocket = struct {
         msg: *MsgHdr,
         flags: u32
     ) !usize {
-        _ = base;
-        _ = msg;
         _ = flags;
-        return kernel.errors.PosixError.ENOSYS;
+        const self: *PacketSocket = @fieldParentPtr("sock", base);
+        const eth = kernel.net.ethernet;
+
+        const name = msg.name orelse
+            return kernel.errors.PosixError.EDESTADDRREQ;
+        if (msg.namelen < @offsetOf(kernel.socket.sockaddr_ll, "addr"))
+            return kernel.errors.PosixError.EINVAL;
+        const sll: *align(1) const kernel.socket.sockaddr_ll = @ptrCast(name);
+        if (sll.family != kernel.socket.AF_PACKET)
+            return kernel.errors.PosixError.EINVAL;
+        if (sll.halen < eth.ETH_ADDR_LEN or
+            msg.namelen < @offsetOf(kernel.socket.sockaddr_ll, "addr") + @as(u32, sll.halen))
+            return kernel.errors.PosixError.EINVAL;
+
+        lock.lock();
+        var ifindex = self.ifindex;
+        var protocol = self.protocol;
+        lock.unlock();
+        if (sll.ifindex != 0)
+            ifindex = @bitCast(sll.ifindex);
+        if (sll.protocol != 0)
+            protocol = sll.protocol;
+
+        const dev = kernel.net.dev.getByIndex(ifindex) orelse
+            return kernel.errors.PosixError.ENXIO;
+        if (dev.flags & kernel.net.intf.IFF_UP == 0)
+            return kernel.errors.PosixError.ENETDOWN;
+
+        const iovecs = try msg.iovecs();
+        const len = kernel.socket.iovLen(iovecs);
+        if (len > dev.mtu)
+            return kernel.errors.PosixError.EMSGSIZE;
+
+        const pkt = kernel.net.Netbuf.new(dev, eth.ETH_HEADER_LEN + len) orelse
+            return kernel.errors.PosixError.ENOMEM;
+        pkt.pull(eth.ETH_HEADER_LEN) catch |err| {
+            pkt.release();
+            return err;
+        };
+        pkt.writeIovecs(iovecs) catch |err| {
+            pkt.release();
+            return err;
+        };
+        try eth.output(
+            pkt,
+            sll.addr[0..eth.ETH_ADDR_LEN].*,
+            std.mem.bigToNative(u16, protocol),
+        );
+        return len;
     }
 
     fn poll(

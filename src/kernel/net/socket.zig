@@ -124,6 +124,13 @@ pub const sockaddr_ll = extern struct {
 
 pub const UIO_MAXIOV: usize = 1024;
 
+pub fn iovLen(iovecs: []const IoVec) usize {
+    var total: usize = 0;
+    for (iovecs) |iov|
+        total +|= iov.len;
+    return total;
+}
+
 // https://elixir.bootlin.com/linux/v7.3.1/source/include/linux/socket.h#L97
 pub const MsgHdr = extern struct {
     name:       ?*anyopaque = null,
