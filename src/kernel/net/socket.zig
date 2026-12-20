@@ -253,6 +253,17 @@ pub const Socket = struct {
         self.rw_queue.wakeUpOne();
     }
 
+    pub fn requeueHead(self: *Socket, pkt: *krn.net.Netbuf) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+
+        pkt.lst.setup();
+        if (self.pkt_list) |head|
+            head.lst.addTail(&pkt.lst);
+        self.pkt_list = pkt;
+        self.rw_queue.wakeUpOne();
+    }
+
     pub fn recvPacket(self: *Socket, flags: u32) !*krn.net.Netbuf {
         self.lock.lock();
         while (true) {

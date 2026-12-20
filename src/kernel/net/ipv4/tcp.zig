@@ -57,7 +57,7 @@ const TCPHeader = extern struct {
     }
 
     pub fn getData(self: *TCPHeader, tcp_total_len: usize) []u8 {
-        const header_len: u32 = self.getDataOffset() * 4;
+        const header_len = self.getHeaderLen();
         const bytes: [*]u8 = @ptrCast(self);
         return bytes[header_len..tcp_total_len];
     }
@@ -88,6 +88,10 @@ const TCPHeader = extern struct {
 
     pub fn setAck(self: *TCPHeader, ack_num: u32) void {
         self.ack_num = std.mem.bigToNative(u32, ack_num);
+    }
+
+    pub fn getHeaderLen(self: *TCPHeader) usize {
+        return @as(usize, self.getDataOffset()) * 4;
     }
 
     pub fn validateCSUM(
@@ -332,6 +336,49 @@ fn replySynAck(
     sock.sock.lock.unlock();
 }
 
+fn sendAck(sock: *krn.net.ipv4.af_inet.IPv4Socket) !void {
+    const hop = routing.lookup(sock.remote_addr) orelse
+        return krn.errors.PosixError.EHOSTUNREACH;
+    const saddr = sock.local_addr;
+
+    const pkt_len = krn.net.ethernet.ETH_HEADER_LEN
+        + krn.net.ipv4.IP_HEADER_LEN_IHL5 + TCP_HDR_LEN;
+    const pkt = krn.net.Netbuf.new(
+        hop.dev,
+        pkt_len
+    ) orelse
+        return krn.errors.PosixError.ENOMEM;
+    pkt.pos = pkt_len - TCP_HDR_LEN;
+    const tcp_hdr = pkt.getPtr(TCPHeader) catch |err| {
+        pkt.release();
+        return err;
+    };
+    tcp_hdr.* = TCPHeader.init(
+        sock.local_port,
+        sock.remote_port
+    );
+    tcp_hdr.setDataOffset(TCP_HDR_LEN / 4);
+    tcp_hdr.setFlags(TCPFlags{ .ACK = true });
+    tcp_hdr.setSeq(sock.snd_nxt);
+    tcp_hdr.setAck(sock.rcv_nxt);
+    tcp_hdr.window = std.mem.nativeToBig(u16, 0xFFFF - 1);
+    tcp_hdr.writeCsum(
+        saddr,
+        sock.remote_addr,
+        TCP_HDR_LEN
+    );
+
+    try krn.net.ipv4.ip.output(
+        pkt,
+        &hop,
+        saddr,
+        sock.remote_addr,
+        sock.sock.protocol,
+        sock.ttl,
+        true
+    );
+}
+
 pub fn receive(
     pkt: *krn.net.Netbuf,
     ip_header: *krn.net.ipv4.ip.IpHeader
@@ -381,10 +428,37 @@ pub fn receive(
             );
         },
         .ESTABLISHED => {
+            const hdr_len = tcp_hdr.getHeaderLen();
+            if (hdr_len < TCP_HDR_LEN or hdr_len > tcp_len)
+                return;
+            const payload_len = tcp_len - hdr_len;
             if (flags.ACK) {
                 ip_sock.snd_una = tcp_hdr.getAck();
                 ip_sock.snd_wnd = tcp_hdr.getWindow();
             }
+            if (payload_len == 0 and !flags.FIN)
+                return;
+
+            if (tcp_hdr.getSeq() != ip_sock.rcv_nxt) {
+                try sendAck(ip_sock);
+                return;
+            }
+            ip_sock.rcv_nxt +%= @intCast(payload_len);
+
+            if (payload_len != 0) {
+                pkt.pos += hdr_len;
+                pkt.data = pkt.data[0 .. pkt.pos + payload_len];
+                dispatched = true;
+                ip_sock.sock.enqueue(pkt);
+            }
+            if (flags.FIN) {
+                ip_sock.rcv_nxt +%= 1;
+                ip_sock.sock.lock.lock();
+                ip_sock.tcp_state = .CLOSE_WAIT;
+                ip_sock.sock.rw_queue.wakeUpAll();
+                ip_sock.sock.lock.unlock();
+            }
+            try sendAck(ip_sock);
         },
         else => {},
     }
@@ -557,7 +631,7 @@ fn sendmsg(
     tcp_header.writeCsum(
         saddr,
         dst_addr,
-        @intCast(payload_len + TCP_HDR_LEN)
+        @intCast(pkt_payload_len + TCP_HDR_LEN)
     );
 
     dispatched = true;
@@ -581,50 +655,29 @@ fn recvmsg(
     flags: u32
 ) !usize {
     _ = try msg.iovecs();
+    const peek = flags & krn.socket.MSG_PEEK != 0;
     const pkt = try base.recvPacket(flags);
-    defer pkt.release();
 
-    const ip_start: usize = krn.net.ethernet.ETH_HEADER_LEN;
-    if (pkt.data.len < ip_start + @sizeOf(krn.net.ipv4.ip.IpHeader))
-        return krn.errors.PosixError.EINVAL;
+    const data = pkt.data[pkt.pos..];
+    const copied = msg.copyToIov(data) catch |err| {
+        if (peek)
+            pkt.release()
+        else
+            base.requeueHead(pkt);
+        return err;
+    };
+    msg.putName(&.{});
+    msg.controllen = 0;
+    msg.flags = 0;
 
-    const ip_h = try pkt.getIpHeader();
-    const ip_len: usize = std.mem.bigToNative(u16, ip_h.tot_len);
-
-    if (ip_len < @sizeOf(krn.net.ipv4.ip.IpHeader) or
-        ip_len > pkt.data.len - ip_start)
-        return krn.errors.PosixError.EINVAL;
-
-    const header_len = @as(usize, ip_h.ihl()) * 4;
-    if (header_len < @sizeOf(krn.net.ipv4.ip.IpHeader) or
-        header_len > ip_len or ip_len - header_len < TCP_HDR_LEN or
-        pkt.pos != ip_start + header_len)
-        return krn.errors.PosixError.EINVAL;
-
-    const tcp_hdr = try pkt.getPtr(TCPHeader);
-    krn.logger.INFO(
-        "TCP recvmsg(): {any}, flags: {any}",
-        .{
-            tcp_hdr,
-            @as(TCPFlags, @bitCast(tcp_hdr.flags))
-        }
-    );
-    // const tcp_len = std.mem.bigToNative(u16, tcp_hdr.length);
-    // if (tcp_len < TCP_HDR_LEN or tcp_len > ip_len - header_len)
-    //     return krn.errors.PosixError.EINVAL;
-    // try pkt.pull(TCP_HDR_LEN);
-
-    // const packet_data = pkt.data[
-    //     pkt.pos .. pkt.pos + tcp_len - TCP_HDR_LEN
-    // ];
-
-    // const sin = krn.socket.sockaddr_in{
-    //     .port = tcp_hdr.src_port,
-    //     .addr = ip_h.saddr
-    // };
-    // msg.putName(std.mem.asBytes(&sin));
-    // return try msg.recvDatagram(packet_data, flags);
-    return 0;
+    if (!peek and copied < data.len) {
+        // User buffer too small - keep the rest for the next recvmsg call.
+        pkt.pos += copied;
+        base.requeueHead(pkt);
+    } else {
+        pkt.release();
+    }
+    return copied;
 }
 
 fn bind(base: *krn.socket.Socket, addr: *anyopaque, addrlen: u32) !void {
