@@ -73,7 +73,7 @@ const packet_protocol_ops = kernel.socket.ProtocolOps{
     .connect        = PacketSocket.connect,
     .recvmsg        = PacketSocket.recvmsg,
     .sendmsg        = PacketSocket.sendmsg,
-    .poll           = PacketSocket.poll,
+    .poll           = kernel.net.ipv4.raw.poll,
     .socketpair     = PacketSocket.socketpair,
     .release        = PacketSocket.release,
     .setopt         = PacketSocket.setopt,
@@ -255,17 +255,6 @@ pub const PacketSocket = struct {
             std.mem.bigToNative(u16, protocol),
         );
         return len;
-    }
-
-    fn poll(
-        base: *kernel.socket.Socket,
-        pollfd: *kernel.poll.PollFd,
-        pollbasetable: ?*kernel.poll.PollTable
-    ) !usize {
-        _ = base;
-        _ = pollfd;
-        _ = pollbasetable;
-        return kernel.errors.PosixError.ENOSYS;
     }
 
     fn socketpair(
