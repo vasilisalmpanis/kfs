@@ -1232,6 +1232,16 @@ pub const kernel = struct {
             zero : [8]u8,
         };
 
+        pub const sockaddr_ll = extern struct {
+            family : u16= 17,
+            protocol : u16,
+            ifindex : i32,
+            hatype : u16,
+            pkttype : u8,
+            halen : u8,
+            addr : [8]u8,
+        };
+
         pub const MsgHdr = extern struct {
             name : ?*anyopaque= null,
             namelen : u32= 0,
@@ -1387,6 +1397,15 @@ pub const kernel = struct {
         pub const unix = struct {
             pub const IPv4Socket = struct {
                 sock : kernel.socket.Socket,
+            };
+
+        };
+
+        pub const packet = struct {
+            pub const PacketSocket = struct {
+                sock : kernel.socket.Socket,
+                ifindex : u32= 0,
+                protocol : u16= 0,
             };
 
         };

@@ -109,6 +109,20 @@ pub const Netbuf = struct {
         @memcpy(self.data[self.pos..][0..data.len], data);
     }
 
+    pub fn writeIovecs(self: *Netbuf, iovecs: []const krn.socket.IoVec) !void {
+        var off = self.pos;
+        for (iovecs) |iov| {
+            if (iov.len == 0)
+                continue;
+            const base = iov.base orelse
+                return krn.errors.PosixError.EFAULT;
+            if (iov.len > self.data.len - off)
+                return krn.errors.PosixError.E2BIG;
+            @memcpy(self.data[off..][0..iov.len], base[0..iov.len]);
+            off += iov.len;
+        }
+    }
+
     pub fn getPtr(self: *Netbuf, comptime t: type) !*t {
         if (self.pos + @sizeOf(t) > self.data.len)
             return krn.errors.PosixError.EINVAL;

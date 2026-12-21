@@ -5,6 +5,7 @@ pub const ETH_ADDR_LEN = 6;
 pub const ETH_HEADER_LEN = 14;
 pub const ETH_MIN_PAYLOAD_LEN = 46;
 
+pub const ETH_P_ALL: u16 	= 0x0003;	// Every packet
 pub const ETH_P_LOOP: u16 	= 0x0060;	// Ethernet Loopback packet
 pub const ETH_P_IP: u16 	= 0x0800;	// Internet Protocol packet
 pub const ETH_P_ARP: u16 	= 0x0806;	// Address Resolution packet
@@ -31,6 +32,7 @@ pub fn receive(netbuf: *krn.net.Netbuf) !void {
         netbuf.release();
         return err;
     };
+    krn.net.packet.deliver(netbuf, eth_header.eth_type);
     // We don't operate in promiscuous mode so the NIC
     // is supposed to filter out packets other than broadcast
     // or with dst hardware address other than the NIC's
