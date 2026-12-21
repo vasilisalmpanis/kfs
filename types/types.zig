@@ -1300,16 +1300,7 @@ pub const kernel = struct {
                     remote_addr : u32= 0,
                     remote_port : u16= 0,
                     connected : bool= false,
-                    con_wq : kernel.wq.WaitQueueHead,
-                    tcp_state : kernel.net.ipv4.tcp.TCPState,
-                    snd_nxt : u32,
-                    snd_una : u32,
-                    snd_wnd : u32,
-                    iss : u32,
-                    mss : u32= 536,
-                    rcv_nxt : u32,
-                    rcv_wnd : u32,
-                    irs : u32,
+                    tcp : ?*kernel.net.ipv4.tcp.TCPData= null,
                 };
 
             };
@@ -1321,6 +1312,21 @@ pub const kernel = struct {
             };
 
             pub const tcp = struct {
+                pub const TCPData = struct {
+                    con_wq : kernel.wq.WaitQueueHead,
+                    tcp_state : kernel.net.ipv4.tcp.TCPState,
+                    snd_nxt : u32= 0,
+                    snd_una : u32= 0,
+                    snd_wnd : u32= 0,
+                    iss : u32= 0,
+                    mss : u32= 536,
+                    unacked_pkts : ?*kernel.net.netbuf.Netbuf= null,
+                    timer : kernel.timer.Timer,
+                    rcv_nxt : u32= 0,
+                    rcv_wnd : u32= 0,
+                    irs : u32= 0,
+                };
+
                 pub const TCPState = enum(u16) {
                     ESTABLISHED = 0,
                     SYN_SENT = 1,

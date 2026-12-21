@@ -19,19 +19,7 @@ pub const IPv4Socket = struct {
     remote_addr:    u32 = 0,
     remote_port:    u16 = 0,
     connected:      bool = false,
-
-    // TCP internal
-    con_wq:         krn.wq.WaitQueueHead = krn.wq.WaitQueueHead.init(),
-    tcp_state:      tcp.TCPState = .CLOSE,
-    snd_nxt:        u32,
-    snd_una:        u32,
-    snd_wnd:        u32,
-    iss:            u32,
-    mss:            u32 = 536,
-
-    rcv_nxt:        u32,
-    rcv_wnd:        u32,
-    irs:            u32,
+    tcp:            ?*tcp.TCPData = null,
 
     pub fn setup(
         self: *IPv4Socket,
@@ -46,36 +34,29 @@ pub const IPv4Socket = struct {
         self.remote_addr = 0;
         self.remote_port = 0;
         self.connected = false;
-        self.tcp_state = .CLOSE;
-        self.snd_nxt = 0;
-        self.snd_una = 0;
-        self.snd_wnd = 0;
-        self.iss = 0;
-        self.rcv_nxt = 0;
-        self.rcv_wnd = 0;
-        self.irs = 0;
-        self.mss = 536;
-        self.con_wq = krn.wq.WaitQueueHead.init();
-        self.con_wq.setup();
     }
 
     pub fn waitConnected(self: *IPv4Socket) !void {
         const base = &self.sock;
         base.lock.lock();
+        const tcp_data = self.tcp orelse {
+            base.lock.unlock();
+            return krn.errors.PosixError.EFAULT;
+        };
         const init_time = krn.currentMs();
         const timeout_ms: u32 = 127_000;
         var remaining_ms: u32 = timeout_ms;
-        while (self.tcp_state == .SYN_SENT) {
+        while (tcp_data.tcp_state == .SYN_SENT) {
             var wq_node = krn.wq.WaitQueueNode.init(krn.task.current());
             wq_node.setup();
-            self.con_wq.addToQueue(&wq_node);
+            tcp_data.con_wq.addToQueue(&wq_node);
             base.lock.unlock();
-            self.con_wq.waitIfInQueue(&wq_node, true, remaining_ms);
+            tcp_data.con_wq.waitIfInQueue(&wq_node, true, remaining_ms);
             if (krn.task.current().hasPendingSignal())
                 return krn.errors.PosixError.ERESTARTSYS;
-            if (self.tcp_state == .ESTABLISHED)
+            if (tcp_data.tcp_state == .ESTABLISHED)
                 return ;
-            if (self.tcp_state == .CLOSE)
+            if (tcp_data.tcp_state == .CLOSE)
                 return krn.errors.PosixError.ECONNREFUSED;
             const curr_time = krn.currentMs();
             const slept_ms = curr_time - init_time;
@@ -119,6 +100,9 @@ fn inet_create(socket_type: u16, protocol: u8) !*krn.socket.Socket {
                 and protocol != krn.net.ipv4.IPPROTO_IP
             )
                 return krn.errors.PosixError.EINVAL;
+            const data = tcp.TCPData.new() orelse
+                return krn.errors.PosixError.ENOMEM;
+            socket.tcp = data;
             socket.sock.protocol = krn.net.ipv4.IPPROTO_TCP;
             socket.sock.ops = &tcp.inet_tcp_ops;
         },

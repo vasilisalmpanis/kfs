@@ -8,6 +8,36 @@ const raw = @import("./raw.zig");
 const MIN_RANDOM_PORT: u16 = 32768;
 const MAX_RANDOM_PORT: u16 = 60999;
 
+pub const TCPData = struct {
+    // TCP internal
+    con_wq:         krn.wq.WaitQueueHead = krn.wq.WaitQueueHead.init(),
+    tcp_state:      TCPState = .CLOSE,
+    snd_nxt:        u32 = 0,
+    snd_una:        u32 = 0,
+    snd_wnd:        u32 = 0,
+    iss:            u32 = 0,
+    mss:            u32 = 536,
+
+    unacked_pkts:   ?*krn.net.Netbuf = null,
+    timer:          krn.timer.Timer = undefined,
+    // TODO: Add counter for SO_SNDBUF
+
+    rcv_nxt:        u32 = 0,
+    rcv_wnd:        u32 = 0,
+    irs:            u32 = 0,
+
+    pub fn new() ?*TCPData {
+        const data = krn.mm.kmalloc(TCPData) orelse
+            return null;
+        data.* = TCPData{};
+        data.con_wq = krn.wq.WaitQueueHead.init();
+        data.con_wq.setup();
+        data.timer = krn.timer.Timer.init(retransmitTimer);
+        data.timer.setup();
+        return data;
+    }
+};
+
 pub const TCPState = enum(u16) {
     ESTABLISHED,
     SYN_SENT,
@@ -167,6 +197,10 @@ const TCPHeader = extern struct {
     }
 };
 
+pub fn retransmitTimer(timer: *krn.timer.Timer) void {
+    _ = timer;
+}
+
 const TCP_HDR_LEN = @sizeOf(TCPHeader);
 
 var sockets: std.AutoHashMap(u16, *krn.socket.Socket) = undefined;
@@ -299,17 +333,19 @@ fn replySynAck(
 ) !void {
     var dispatched: bool = false;
     defer if (!dispatched) pkt.release();
+    const tcp = sock.tcp orelse
+        return krn.errors.PosixError.EFAULT;
 
-    sock.snd_una = tcp_hdr.getAck();
+    tcp.snd_una = tcp_hdr.getAck();
     const src_port = std.mem.bigToNative(u16, tcp_hdr.src_port);
     const dst_port = std.mem.bigToNative(u16, tcp_hdr.dst_port);
     const daddr = ip_header.daddr;
     const saddr = ip_header.saddr;
-    sock.irs = tcp_hdr.getSeq();
-    sock.rcv_nxt = sock.irs +% 1;
-    sock.snd_wnd = tcp_hdr.getWindow();
-    tcp_hdr.setSeq(sock.snd_nxt);
-    tcp_hdr.setAck(sock.rcv_nxt);
+    tcp.irs = tcp_hdr.getSeq();
+    tcp.rcv_nxt = tcp.irs +% 1;
+    tcp.snd_wnd = tcp_hdr.getWindow();
+    tcp_hdr.setSeq(tcp.snd_nxt);
+    tcp_hdr.setAck(tcp.rcv_nxt);
     tcp_hdr.setFlags(TCPFlags{
         .ACK = true
     });
@@ -330,13 +366,15 @@ fn replySynAck(
         sock.ttl,
         true
     );
-    sock.tcp_state = .ESTABLISHED;
+    tcp.tcp_state = .ESTABLISHED;
     sock.sock.lock.lock();
-    sock.con_wq.wakeUpAll();
+    tcp.con_wq.wakeUpAll();
     sock.sock.lock.unlock();
 }
 
 fn sendAck(sock: *krn.net.ipv4.af_inet.IPv4Socket) !void {
+    const tcp = sock.tcp orelse
+        return krn.errors.PosixError.EFAULT;
     const hop = routing.lookup(sock.remote_addr) orelse
         return krn.errors.PosixError.EHOSTUNREACH;
     const saddr = sock.local_addr;
@@ -359,8 +397,8 @@ fn sendAck(sock: *krn.net.ipv4.af_inet.IPv4Socket) !void {
     );
     tcp_hdr.setDataOffset(TCP_HDR_LEN / 4);
     tcp_hdr.setFlags(TCPFlags{ .ACK = true });
-    tcp_hdr.setSeq(sock.snd_nxt);
-    tcp_hdr.setAck(sock.rcv_nxt);
+    tcp_hdr.setSeq(tcp.snd_nxt);
+    tcp_hdr.setAck(tcp.rcv_nxt);
     tcp_hdr.window = std.mem.nativeToBig(u16, 0xFFFF - 1);
     tcp_hdr.writeCsum(
         saddr,
@@ -411,9 +449,11 @@ pub fn receive(
     );
 
     const flags = tcp_hdr.getFlags();
-    switch (ip_sock.tcp_state) {
+    const tcp = ip_sock.tcp orelse
+        return krn.errors.PosixError.EFAULT;
+    switch (tcp.tcp_state) {
         .SYN_SENT => {
-            if (tcp_hdr.getAck() != ip_sock.snd_nxt)
+            if (tcp_hdr.getAck() != tcp.snd_nxt)
                 return;
             if (!flags.SYN or !flags.ACK) {
                 return;
@@ -433,17 +473,22 @@ pub fn receive(
                 return;
             const payload_len = tcp_len - hdr_len;
             if (flags.ACK) {
-                ip_sock.snd_una = tcp_hdr.getAck();
-                ip_sock.snd_wnd = tcp_hdr.getWindow();
+                tcp.snd_una = tcp_hdr.getAck();
+                tcp.snd_wnd = tcp_hdr.getWindow();
             }
             if (payload_len == 0 and !flags.FIN)
                 return;
 
-            if (tcp_hdr.getSeq() != ip_sock.rcv_nxt) {
+            if (tcp_hdr.getSeq() != tcp.rcv_nxt) {
+                // We drop packets that are not the next
+                // sequence we can accept so the peer can
+                // retransmit them. A possible improvement
+                // would be to do SACK and only wake up
+                // the reader if the range is filled.
                 try sendAck(ip_sock);
                 return;
             }
-            ip_sock.rcv_nxt +%= @intCast(payload_len);
+            tcp.rcv_nxt +%= @intCast(payload_len);
 
             if (payload_len != 0) {
                 pkt.pos += hdr_len;
@@ -452,9 +497,9 @@ pub fn receive(
                 ip_sock.sock.enqueue(pkt);
             }
             if (flags.FIN) {
-                ip_sock.rcv_nxt +%= 1;
+                tcp.rcv_nxt +%= 1;
                 ip_sock.sock.lock.lock();
-                ip_sock.tcp_state = .CLOSE_WAIT;
+                tcp.tcp_state = .CLOSE_WAIT;
                 ip_sock.sock.rw_queue.wakeUpAll();
                 ip_sock.sock.lock.unlock();
             }
@@ -472,9 +517,11 @@ fn connect(
     const self: *krn.net.ipv4.af_inet.IPv4Socket = @fieldParentPtr(
         "sock", base
     );
+    const tcp = self.tcp orelse
+        return krn.errors.PosixError.EFAULT;
     if (self.connected)
         return krn.errors.PosixError.EISCONN;
-    if (self.tcp_state != .CLOSE)
+    if (tcp.tcp_state != .CLOSE)
         return krn.errors.PosixError.EINPROGRESS;
     if (addrlen < @sizeOf(krn.socket.sockaddr_in))
         return krn.errors.PosixError.EFAULT;
@@ -515,12 +562,12 @@ fn connect(
     });
     tcp_hdr.setDataOffset(TCP_HDR_LEN / 4);
     tcp_hdr.window = std.mem.nativeToBig(u16, 0xFFFF - 1);
-    tcp_hdr.setSeq(self.iss);
+    tcp_hdr.setSeq(tcp.iss);
     tcp_hdr.writeCsum(saddr, self.remote_addr, TCP_HDR_LEN);
 
-    self.tcp_state = .SYN_SENT;
-    self.snd_una = self.iss;
-    self.snd_nxt = self.iss + 1;
+    tcp.tcp_state = .SYN_SENT;
+    tcp.snd_una = tcp.iss;
+    tcp.snd_nxt = tcp.iss + 1;
     try krn.net.ipv4.ip.output(
         pkt, &hop,
         saddr,
@@ -542,7 +589,9 @@ fn sendmsg(
     const self: *krn.net.ipv4.af_inet.IPv4Socket = @fieldParentPtr(
         "sock", base
     );
-    if (self.tcp_state == .SYN_RECV or self.tcp_state == .SYN_SENT) {
+    const tcp = self.tcp orelse
+        return krn.errors.PosixError.EFAULT;
+    if (tcp.tcp_state == .SYN_RECV or tcp.tcp_state == .SYN_SENT) {
         if (
             base.file.flags & krn.fs.file.O_NONBLOCK != 0
             or flags & krn.socket.MSG_DONTWAIT != 0
@@ -550,7 +599,7 @@ fn sendmsg(
             return krn.errors.PosixError.EINPROGRESS;
         try self.waitConnected();
     }
-    if (self.tcp_state != .ESTABLISHED and self.tcp_state != .CLOSE_WAIT) {
+    if (tcp.tcp_state != .ESTABLISHED and tcp.tcp_state != .CLOSE_WAIT) {
         return krn.errors.PosixError.EPIPE;
     }
 
@@ -598,7 +647,7 @@ fn sendmsg(
     const headers_len = krn.net.ipv4.IP_HEADER_LEN_IHL5 + TCP_HDR_LEN;
     const pkt_payload_len = @min(
         next_hop.intf.mtu - headers_len,
-        self.mss,
+        tcp.mss,
         payload_len
     );
 
@@ -624,10 +673,10 @@ fn sendmsg(
     tcp_header.setFlags(TCPFlags{
         .ACK = true
     });
-    tcp_header.setSeq(self.snd_nxt);
-    tcp_header.setAck(self.rcv_nxt);
+    tcp_header.setSeq(tcp.snd_nxt);
+    tcp_header.setAck(tcp.rcv_nxt);
     tcp_header.window = std.mem.nativeToBig(u16, 0xFFFE);
-    self.snd_nxt +%= pkt_payload_len;
+    tcp.snd_nxt +%= pkt_payload_len;
     tcp_header.writeCsum(
         saddr,
         dst_addr,
@@ -737,6 +786,13 @@ fn release(base: *krn.socket.Socket) !void {
     if (base.pkt_list) |head| {
         base.pkt_list = null;
         head.freePackets();
+    }
+    if (self.tcp) |data| {
+        if (data.unacked_pkts) |head| {
+            head.freePackets();
+        }
+        _ = krn.timer.delSync(&data.timer);
+        krn.mm.kfree(data);
     }
     krn.mm.kfree(self);
 }
