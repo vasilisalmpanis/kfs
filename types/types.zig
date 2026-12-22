@@ -2617,6 +2617,9 @@ pub const drivers = struct {
                 wait_queue : kernel.wq.WaitQueueHead,
                 rx_curr : u8= 0,
                 tx_curr : u8= 0,
+                tx_clean : u8= 0,
+                tx_bufs : [8]?*kernel.net.netbuf.Netbuf,
+                tx_lock : kernel.Spinlock,
             };
 
         };

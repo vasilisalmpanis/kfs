@@ -4,6 +4,12 @@ const kernel = @import("kernel");
 const arch = @import("arch");
 const std = @import("std");
 
+// Hardware Specification:
+// TX Descriptors   page 35
+// TX Interrupts    page 54
+// REG ICR          page 296
+// https://www.intel.com/content/dam/doc/manual/pci-pci-x-family-gbe-controllers-software-dev-manual.pdf
+
 const REG_CTRL: u16       =  0x0000;
 const REG_STATUS: u16     =  0x0008;
 const REG_EEPROM: u16     =  0x0014;
@@ -12,11 +18,12 @@ const REG_IMASK: u16      =  0x00D0;
 const REG_ICR: u16        =  0x00C0;
 const REG_IMC: u16        =  0x00D8;
 
+const INT_TXDW: u32       =  1 << 0;
 const INT_LSC: u32        =  1 << 2;
 const INT_RXDMT0: u32     =  1 << 4;
 const INT_RXO: u32        =  1 << 6;
 const INT_RXT0: u32       =  1 << 7;
-const INT_MASK: u32       = INT_LSC | INT_RXDMT0 | INT_RXO | INT_RXT0;
+const INT_MASK: u32       = INT_TXDW | INT_LSC | INT_RXDMT0 | INT_RXO | INT_RXT0;
 
 const REG_RCTRL: u16      =  0x0100;
 const REG_RXDESCLO: u16   =  0x2800;
@@ -170,6 +177,9 @@ pub const E1000Device = struct {
     wait_queue:     kernel.wq.WaitQueueHead = kernel.wq.WaitQueueHead.init(),
     rx_curr:        u8 = 0,
     tx_curr:        u8 = 0,
+    tx_clean:       u8 = 0,
+    tx_bufs:        [E1000_NUM_TX_DESC]?*kernel.net.Netbuf = @splat(null),
+    tx_lock:        kernel.Spinlock = kernel.Spinlock.init(),
 
     fn writeCommand(self: *E1000Device, reg: u16, command: u32) void {
         self.mem[reg / 4] = command;
@@ -323,6 +333,10 @@ pub const E1000Device = struct {
         self.writeCommand(REG_TCTRL, 0);
         _ = self.readCommand(REG_STATUS);
 
+        for (self.tx_bufs) |buf| {
+            if (buf) |packet|
+                packet.release();
+        }
         for (self.rx_buffers) |buffer| {
             if (buffer) |dma|
                 dma.free();
@@ -366,6 +380,32 @@ pub const E1000Device = struct {
         }
     }
 
+    fn txNext(idx: u8) u8 {
+        return (idx + 1) % @as(u8, E1000_NUM_TX_DESC);
+    }
+
+    fn txDone(self: *E1000Device) bool {
+        return self.tx_bufs[self.tx_clean] != null and
+            self.tx_descs[self.tx_clean].status & TSTA_DD != 0;
+    }
+
+    fn popTransmitted(self: *E1000Device) ?*kernel.net.Netbuf {
+        const state = self.tx_lock.lock_irq_disable();
+        defer self.tx_lock.unlock_irq_enable(state);
+
+        if (!self.txDone())
+            return null;
+        const packet = self.tx_bufs[self.tx_clean];
+        self.tx_bufs[self.tx_clean] = null;
+        self.tx_clean = txNext(self.tx_clean);
+        return packet;
+    }
+
+    fn handleTransmit(self: *E1000Device) void {
+        while (self.popTransmitted()) |packet|
+            packet.release();
+    }
+
     fn handleEvent(self: *E1000Device) void {
         const status: u32 = self.readCommand(REG_ICR);
         if (status == 0)
@@ -380,7 +420,7 @@ pub const E1000Device = struct {
         if (status & INT_RXO != 0) {
             kernel.logger.INFO("e1000 receive overrun", .{});
         }
-        if (status & (INT_RXDMT0 | INT_RXO | INT_RXT0) != 0)
+        if (status & (INT_TXDW | INT_RXDMT0 | INT_RXO | INT_RXT0) != 0)
             self.wait_queue.wakeUpOne();
     }
 
@@ -437,15 +477,26 @@ pub const E1000Device = struct {
         kernel.logger.INFO("e1000 ready, IRQ {d}", .{self.int_line});
     }
 
-    pub fn sendPacket(self: *E1000Device, p_data: u32, p_len: u16) void {
-        self.tx_descs[self.tx_curr].addr = p_data;
-        self.tx_descs[self.tx_curr].len = p_len;
-        self.tx_descs[self.tx_curr].cmd = CMD_EOP | CMD_IFCS | CMD_RS;
-        self.tx_descs[self.tx_curr].status = 0;
-        const old_cur: u32 = self.tx_curr;
-        self.tx_curr = (self.tx_curr + 1) % @as(u8, E1000_NUM_TX_DESC);
-        self.writeCommand(REG_TXDESCTAIL, self.tx_curr);
-        while ((self.tx_descs[old_cur].status & TSTA_DD) == 0) {}
+    pub fn sendPacket(
+        self: *E1000Device,
+        packet: *kernel.net.Netbuf,
+        phys: u32,
+    ) !void {
+        const state = self.tx_lock.lock_irq_disable();
+        defer self.tx_lock.unlock_irq_enable(state);
+
+        const next = txNext(self.tx_curr);
+        if (next == self.tx_clean)
+            return kernel.errors.PosixError.ENOBUFS;
+
+        const desc = &self.tx_descs[self.tx_curr];
+        desc.addr = phys;
+        desc.len = @intCast(packet.data.len);
+        desc.cmd = CMD_EOP | CMD_IFCS | CMD_RS;
+        desc.status = 0;
+        self.tx_bufs[self.tx_curr] = packet;
+        self.tx_curr = next;
+        self.writeCommand(REG_TXDESCTAIL, next);
     }
 };
 
@@ -524,6 +575,7 @@ fn e1000_kthread(data: ?*const anyopaque) i32 {
 
     while (!kernel.task.current().should_stop) {
         nic.wait_queue.wait(false, 0);
+        nic.handleTransmit();
         nic.handleReceive(net_dev);
     }
     return 0;
@@ -538,14 +590,21 @@ fn e1000_up(net_dev: *kernel.net.dev.NetDevice) !void {
 
 fn e1000_xmit(packet: *kernel.net.Netbuf) !void {
     const e1000: *E1000Device = @ptrCast(@alignCast(packet.dev.priv));
+    if (packet.dev.flags & kernel.net.intf.IFF_UP == 0) {
+        packet.release();
+        return kernel.errors.PosixError.ENETDOWN;
+    }
+    e1000.handleTransmit();
     const phys_addr = kernel.mm.lookupPhys(
         @intFromPtr(packet.data.ptr)
     ) orelse {
         packet.release();
         return kernel.errors.PosixError.EBADMSG;
     };
-    e1000.sendPacket(phys_addr, @intCast(packet.data.len));
-    packet.release();
+    e1000.sendPacket(packet, phys_addr) catch |err| {
+        packet.release();
+        return err;
+    };
 }
 
 // Normally setting mtu is an operation of the NIC
