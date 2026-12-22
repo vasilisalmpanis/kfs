@@ -1300,7 +1300,6 @@ pub const kernel = struct {
                     remote_addr : u32= 0,
                     remote_port : u16= 0,
                     connected : bool= false,
-                    tcp : ?*kernel.net.ipv4.tcp.TCPData= null,
                 };
 
             };
@@ -1312,7 +1311,8 @@ pub const kernel = struct {
             };
 
             pub const tcp = struct {
-                pub const TCPData = struct {
+                pub const TCPSocket = struct {
+                    inet : kernel.net.ipv4.af_inet.IPv4Socket,
                     con_wq : kernel.wq.WaitQueueHead,
                     tcp_state : kernel.net.ipv4.tcp.TCPState,
                     snd_nxt : u32= 0,

@@ -4,12 +4,14 @@ const routing = @import("route.zig");
 const devinet = @import("./dev.zig");
 const arp = @import("../arp.zig");
 const raw = @import("./raw.zig");
+const IPv4Socket = @import("./af_inet.zig").IPv4Socket;
 
 const MIN_RANDOM_PORT: u16 = 32768;
 const MAX_RANDOM_PORT: u16 = 60999;
 
-pub const TCPData = struct {
-    // TCP internal
+pub const TCPSocket = struct {
+    inet:           IPv4Socket,
+
     con_wq:         krn.wq.WaitQueueHead = krn.wq.WaitQueueHead.init(),
     tcp_state:      TCPState = .CLOSE,
     snd_nxt:        u32 = 0,
@@ -19,24 +21,64 @@ pub const TCPData = struct {
     mss:            u32 = 536,
 
     unacked_pkts:   ?*krn.net.Netbuf = null,
-    timer:          krn.timer.Timer = undefined,
+    timer:          krn.timer.Timer = krn.timer.Timer.init(retransmitTimer),
     // TODO: Add counter for SO_SNDBUF
 
     rcv_nxt:        u32 = 0,
     rcv_wnd:        u32 = 0,
     irs:            u32 = 0,
 
-    pub fn new() ?*TCPData {
-        const data = krn.mm.kmalloc(TCPData) orelse
-            return null;
-        data.* = TCPData{};
-        data.con_wq = krn.wq.WaitQueueHead.init();
-        data.con_wq.setup();
-        data.timer = krn.timer.Timer.init(retransmitTimer);
-        data.timer.setup();
-        return data;
+    pub fn fromBase(base: *krn.socket.Socket) *TCPSocket {
+        return fromInet(@fieldParentPtr("sock", base));
+    }
+
+    pub fn fromInet(inet: *IPv4Socket) *TCPSocket {
+        return @fieldParentPtr("inet", inet);
+    }
+
+    pub fn waitConnected(self: *TCPSocket) !void {
+        const base = &self.inet.sock;
+        base.lock.lock();
+        const init_time = krn.currentMs();
+        const timeout_ms: u32 = 127_000;
+        var remaining_ms: u32 = timeout_ms;
+        while (self.tcp_state == .SYN_SENT) {
+            var wq_node = krn.wq.WaitQueueNode.init(krn.task.current());
+            wq_node.setup();
+            self.con_wq.addToQueue(&wq_node);
+            base.lock.unlock();
+            self.con_wq.waitIfInQueue(&wq_node, true, remaining_ms);
+            if (krn.task.current().hasPendingSignal())
+                return krn.errors.PosixError.ERESTARTSYS;
+            if (self.tcp_state == .ESTABLISHED)
+                return ;
+            if (self.tcp_state == .CLOSE)
+                return krn.errors.PosixError.ECONNREFUSED;
+            const curr_time = krn.currentMs();
+            const slept_ms = curr_time - init_time;
+            if (slept_ms >= timeout_ms)
+                return krn.errors.PosixError.ETIMEDOUT;
+            remaining_ms = timeout_ms - slept_ms;
+            base.lock.lock();
+        }
+        base.lock.unlock();
     }
 };
+
+pub fn create() !*krn.socket.Socket {
+    const self = krn.mm.kmalloc(TCPSocket) orelse
+        return krn.errors.PosixError.ENOMEM;
+    self.* = TCPSocket{ .inet = undefined };
+    self.inet.setup(
+        krn.socket.AF_INET,
+        krn.socket.SOCK_STREAM,
+        krn.net.ipv4.IPPROTO_TCP
+    );
+    self.inet.sock.ops = &inet_tcp_ops;
+    self.con_wq.setup();
+    self.timer.setup();
+    return &self.inet.sock;
+}
 
 pub const TCPState = enum(u16) {
     ESTABLISHED,
@@ -206,7 +248,7 @@ const TCP_HDR_LEN = @sizeOf(TCPHeader);
 var sockets: std.AutoHashMap(u16, *krn.socket.Socket) = undefined;
 var lock = krn.Mutex.init();
 
-fn add(ip_sock: *krn.net.ipv4.af_inet.IPv4Socket) !void {
+fn add(ip_sock: *IPv4Socket) !void {
     lock.lock();
     defer lock.unlock();
 
@@ -219,7 +261,7 @@ pub fn get(
     dst_addr: u32,
     dst_port: u16,
 
-) ?*krn.net.ipv4.af_inet.IPv4Socket {
+) ?*IPv4Socket {
     lock.lock();
     defer lock.unlock();
 
@@ -231,7 +273,7 @@ pub fn get(
     );
 }
 
-pub fn del(ip_sock: *krn.net.ipv4.af_inet.IPv4Socket) void {
+pub fn del(ip_sock: *IPv4Socket) void {
     lock.lock();
     defer lock.unlock();
 
@@ -251,13 +293,13 @@ fn getLocked(
     src_port: u16,
     dst_addr: u32,
     dst_port: u16,
-) ?*krn.net.ipv4.af_inet.IPv4Socket {
+) ?*IPv4Socket {
     const head = sockets.get(dst_port) orelse
         return null;
     var it = head.list.iterator();
     while (it.next()) |node| {
         const base = node.curr.entry(krn.socket.Socket, "list");
-        const sock: *krn.net.ipv4.af_inet.IPv4Socket = @fieldParentPtr(
+        const sock: *IPv4Socket = @fieldParentPtr(
             "sock", base
         );
         if (sock.local_addr != 0 and sock.local_addr != dst_addr)
@@ -272,7 +314,7 @@ fn getLocked(
     return null;
 }
 
-fn addLocked(ip_sock: *krn.net.ipv4.af_inet.IPv4Socket) !void {
+fn addLocked(ip_sock: *IPv4Socket) !void {
     const addr = ip_sock.local_addr;
     const port = ip_sock.local_port;
     if (sockets.get(port)) |head| {
@@ -281,7 +323,7 @@ fn addLocked(ip_sock: *krn.net.ipv4.af_inet.IPv4Socket) !void {
             const base = node.curr.entry(
                 krn.socket.Socket, "list"
             );
-            const curr: *krn.net.ipv4.af_inet.IPv4Socket = @fieldParentPtr(
+            const curr: *IPv4Socket = @fieldParentPtr(
                 "sock", base
             );
             if (addr == 0 or curr.local_addr == 0 or addr == curr.local_addr)
@@ -295,7 +337,7 @@ fn addLocked(ip_sock: *krn.net.ipv4.af_inet.IPv4Socket) !void {
 }
 
 fn bindLocked(
-    ip_sock: *krn.net.ipv4.af_inet.IPv4Socket,
+    ip_sock: *IPv4Socket,
     addr: u32,
     port: u16
 ) !void {
@@ -325,7 +367,7 @@ fn bindLocked(
 }
 
 fn replySynAck(
-    sock: *krn.net.ipv4.af_inet.IPv4Socket,
+    sock: *IPv4Socket,
     tcp_hdr: *TCPHeader,
     pkt: *krn.net.Netbuf,
     ip_header: *krn.net.ipv4.ip.IpHeader,
@@ -333,8 +375,7 @@ fn replySynAck(
 ) !void {
     var dispatched: bool = false;
     defer if (!dispatched) pkt.release();
-    const tcp = sock.tcp orelse
-        return krn.errors.PosixError.EFAULT;
+    const tcp = TCPSocket.fromInet(sock);
 
     tcp.snd_una = tcp_hdr.getAck();
     const src_port = std.mem.bigToNative(u16, tcp_hdr.src_port);
@@ -372,9 +413,8 @@ fn replySynAck(
     sock.sock.lock.unlock();
 }
 
-fn sendAck(sock: *krn.net.ipv4.af_inet.IPv4Socket) !void {
-    const tcp = sock.tcp orelse
-        return krn.errors.PosixError.EFAULT;
+fn sendAck(sock: *IPv4Socket) !void {
+    const tcp = TCPSocket.fromInet(sock);
     const hop = routing.lookup(sock.remote_addr) orelse
         return krn.errors.PosixError.EHOSTUNREACH;
     const saddr = sock.local_addr;
@@ -449,8 +489,7 @@ pub fn receive(
     );
 
     const flags = tcp_hdr.getFlags();
-    const tcp = ip_sock.tcp orelse
-        return krn.errors.PosixError.EFAULT;
+    const tcp = TCPSocket.fromInet(ip_sock);
     switch (tcp.tcp_state) {
         .SYN_SENT => {
             if (tcp_hdr.getAck() != tcp.snd_nxt)
@@ -514,11 +553,10 @@ fn connect(
     addr: *anyopaque,
     addrlen: u32
 ) !void {
-    const self: *krn.net.ipv4.af_inet.IPv4Socket = @fieldParentPtr(
+    const self: *IPv4Socket = @fieldParentPtr(
         "sock", base
     );
-    const tcp = self.tcp orelse
-        return krn.errors.PosixError.EFAULT;
+    const tcp = TCPSocket.fromInet(self);
     if (self.connected)
         return krn.errors.PosixError.EISCONN;
     if (tcp.tcp_state != .CLOSE)
@@ -578,7 +616,7 @@ fn connect(
     );
     if (base.file.flags & krn.fs.file.O_NONBLOCK != 0)
         return krn.errors.PosixError.EINPROGRESS;
-    try self.waitConnected();
+    try tcp.waitConnected();
 }
 
 fn sendmsg(
@@ -586,18 +624,17 @@ fn sendmsg(
     msg: *krn.socket.MsgHdr,
     flags: u32
 ) !usize {
-    const self: *krn.net.ipv4.af_inet.IPv4Socket = @fieldParentPtr(
+    const self: *IPv4Socket = @fieldParentPtr(
         "sock", base
     );
-    const tcp = self.tcp orelse
-        return krn.errors.PosixError.EFAULT;
+    const tcp = TCPSocket.fromInet(self);
     if (tcp.tcp_state == .SYN_RECV or tcp.tcp_state == .SYN_SENT) {
         if (
             base.file.flags & krn.fs.file.O_NONBLOCK != 0
             or flags & krn.socket.MSG_DONTWAIT != 0
         )
             return krn.errors.PosixError.EINPROGRESS;
-        try self.waitConnected();
+        try tcp.waitConnected();
     }
     if (tcp.tcp_state != .ESTABLISHED and tcp.tcp_state != .CLOSE_WAIT) {
         return krn.errors.PosixError.EPIPE;
@@ -730,7 +767,7 @@ fn recvmsg(
 }
 
 fn bind(base: *krn.socket.Socket, addr: *anyopaque, addrlen: u32) !void {
-    const self: *krn.net.ipv4.af_inet.IPv4Socket = @fieldParentPtr(
+    const self: *IPv4Socket = @fieldParentPtr(
         "sock", base
     );
     if (addrlen < @sizeOf(krn.socket.sockaddr_in))
@@ -759,7 +796,7 @@ fn getName(
     addr: *krn.socket.sockaddr,
     peer: bool
 ) !usize {
-    const self: *krn.net.ipv4.af_inet.IPv4Socket = @fieldParentPtr(
+    const self: *IPv4Socket = @fieldParentPtr(
         "sock", base
     );
     const addr_in: *krn.socket.sockaddr_in = @ptrCast(@alignCast(addr));
@@ -779,7 +816,7 @@ fn getName(
 }
 
 fn release(base: *krn.socket.Socket) !void {
-    const self: *krn.net.ipv4.af_inet.IPv4Socket = @fieldParentPtr(
+    const self: *IPv4Socket = @fieldParentPtr(
         "sock", base
     );
     del(self);
@@ -787,14 +824,13 @@ fn release(base: *krn.socket.Socket) !void {
         base.pkt_list = null;
         head.freePackets();
     }
-    if (self.tcp) |data| {
-        if (data.unacked_pkts) |head| {
-            head.freePackets();
-        }
-        _ = krn.timer.delSync(&data.timer);
-        krn.mm.kfree(data);
+    const tcp = TCPSocket.fromInet(self);
+    _ = krn.timer.delSync(&tcp.timer);
+    if (tcp.unacked_pkts) |head| {
+        tcp.unacked_pkts = null;
+        head.freePackets();
     }
-    krn.mm.kfree(self);
+    krn.mm.kfree(tcp);
 }
 
 pub const inet_tcp_ops = krn.socket.ProtocolOps{

@@ -19,7 +19,6 @@ pub const IPv4Socket = struct {
     remote_addr:    u32 = 0,
     remote_port:    u16 = 0,
     connected:      bool = false,
-    tcp:            ?*tcp.TCPData = null,
 
     pub fn setup(
         self: *IPv4Socket,
@@ -35,38 +34,6 @@ pub const IPv4Socket = struct {
         self.remote_port = 0;
         self.connected = false;
     }
-
-    pub fn waitConnected(self: *IPv4Socket) !void {
-        const base = &self.sock;
-        base.lock.lock();
-        const tcp_data = self.tcp orelse {
-            base.lock.unlock();
-            return krn.errors.PosixError.EFAULT;
-        };
-        const init_time = krn.currentMs();
-        const timeout_ms: u32 = 127_000;
-        var remaining_ms: u32 = timeout_ms;
-        while (tcp_data.tcp_state == .SYN_SENT) {
-            var wq_node = krn.wq.WaitQueueNode.init(krn.task.current());
-            wq_node.setup();
-            tcp_data.con_wq.addToQueue(&wq_node);
-            base.lock.unlock();
-            tcp_data.con_wq.waitIfInQueue(&wq_node, true, remaining_ms);
-            if (krn.task.current().hasPendingSignal())
-                return krn.errors.PosixError.ERESTARTSYS;
-            if (tcp_data.tcp_state == .ESTABLISHED)
-                return ;
-            if (tcp_data.tcp_state == .CLOSE)
-                return krn.errors.PosixError.ECONNREFUSED;
-            const curr_time = krn.currentMs();
-            const slept_ms = curr_time - init_time;
-            if (slept_ms >= timeout_ms)
-                return krn.errors.PosixError.ETIMEDOUT;
-            remaining_ms = timeout_ms - slept_ms;
-            base.lock.lock();
-        }
-        base.lock.unlock();
-    }
 };
 
 pub const inet_family = krn.socket.ProtocolFamily {
@@ -75,6 +42,15 @@ pub const inet_family = krn.socket.ProtocolFamily {
 
 
 fn inet_create(socket_type: u16, protocol: u8) !*krn.socket.Socket {
+    if (socket_type == krn.socket.SOCK_STREAM) {
+        if (
+            protocol != krn.net.ipv4.IPPROTO_TCP
+            and protocol != krn.net.ipv4.IPPROTO_IP
+        )
+            return krn.errors.PosixError.EINVAL;
+        return tcp.create();
+    }
+
     const socket = krn.mm.kmalloc(IPv4Socket) orelse
         return krn.errors.PosixError.ENOMEM;
     errdefer krn.mm.kfree(socket);
@@ -93,18 +69,6 @@ fn inet_create(socket_type: u16, protocol: u8) !*krn.socket.Socket {
                 return krn.errors.PosixError.EINVAL;
             socket.sock.protocol = krn.net.ipv4.IPPROTO_UDP;
             socket.sock.ops = &udp.inet_udp_ops;
-        },
-        krn.socket.SOCK_STREAM => {
-            if (
-                protocol != krn.net.ipv4.IPPROTO_TCP
-                and protocol != krn.net.ipv4.IPPROTO_IP
-            )
-                return krn.errors.PosixError.EINVAL;
-            const data = tcp.TCPData.new() orelse
-                return krn.errors.PosixError.ENOMEM;
-            socket.tcp = data;
-            socket.sock.protocol = krn.net.ipv4.IPPROTO_TCP;
-            socket.sock.ops = &tcp.inet_tcp_ops;
         },
         else => {
             return krn.errors.PosixError.EAFNOSUPPORT;
