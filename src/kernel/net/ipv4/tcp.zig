@@ -58,7 +58,7 @@ pub const TCPSocket = struct {
     tcp_state:      TCPState = .CLOSE,
     snd_nxt:        u32 = 0,
     snd_una:        u32 = 0,
-    snd_wnd:        u32 = 0,
+    snd_wnd:        u16 = 0,
     iss:            u32 = 0,
     mss:            u32 = 536,
 
@@ -67,7 +67,7 @@ pub const TCPSocket = struct {
     // TODO: Add counter for SO_SNDBUF
 
     rcv_nxt:        u32 = 0,
-    rcv_wnd:        u32 = 0,
+    rcv_wnd:        u16 = 0,
     irs:            u32 = 0,
 
     pub fn fromBase(base: *krn.socket.Socket) *TCPSocket {
@@ -76,6 +76,51 @@ pub const TCPSocket = struct {
 
     pub fn fromInet(inet: *IPv4Socket) *TCPSocket {
         return @fieldParentPtr("inet", inet);
+    }
+
+    fn recvPacket(self: *TCPSocket, flags: u32) !*krn.net.Netbuf {
+        const base = &self.inet.sock;
+        base.lock.lock();
+        while (true) {
+            if (base.pkt_list) |head| {
+                defer base.lock.unlock();
+                if (flags & krn.socket.MSG_PEEK != 0)
+                    return head.clone() orelse
+                        return krn.errors.PosixError.ENOMEM;
+                return base.dequeueNoLock().?;
+            }
+            switch (self.tcp_state) {
+                .SYN_SENT, .ESTABLISHED => {},
+                .CLOSE => {
+                    base.lock.unlock();
+                    return krn.errors.PosixError.ECONNRESET;
+                },
+                else => {
+                    base.lock.unlock();
+                    // TODO handle this
+                    krn.logger.ERROR("UNHANDLED STATE IN TCP RECVFROM", .{});
+                    return krn.errors.PosixError.ECONNRESET;
+                },
+            }
+            if (
+                flags & krn.socket.MSG_DONTWAIT != 0
+                or base.file.flags & krn.fs.file.O_NONBLOCK != 0
+            ) {
+                base.lock.unlock();
+                return krn.errors.PosixError.EAGAIN;
+            }
+
+            var wq_node = krn.wq.WaitQueueNode.init(krn.task.current());
+            wq_node.setup();
+
+            base.rw_queue.addToQueue(&wq_node);
+            base.lock.unlock();
+            base.rw_queue.waitIfInQueue(&wq_node, true, 0);
+
+            if (krn.task.current().hasPendingSignal())
+                return krn.errors.PosixError.ERESTARTSYS;
+            base.lock.lock();
+        }
     }
 
     pub fn waitConnected(self: *TCPSocket) !void {
@@ -107,6 +152,14 @@ pub const TCPSocket = struct {
         base.lock.unlock();
         if (state == .CLOSE)
             return krn.errors.PosixError.ECONNREFUSED;
+    }
+
+    fn setClosed(self: *TCPSocket) void {
+        self.inet.sock.lock.lock();
+        self.tcp_state = .CLOSE;
+        self.con_wq.wakeUpAll();
+        self.inet.sock.rw_queue.wakeUpAll();
+        self.inet.sock.lock.unlock();
     }
 };
 
@@ -425,7 +478,7 @@ fn sendSegment(
     const pkt_len = krn.net.ethernet.ETH_HEADER_LEN
         + krn.net.ipv4.IP_HEADER_LEN_IHL5 + TCP_HDR_LEN + payload.len;
     const pkt = krn.net.Netbuf.new(
-        hop.dev,
+        hop.intf,
         pkt_len
     ) orelse
         return krn.errors.PosixError.ENOMEM;
@@ -451,7 +504,7 @@ fn sendSegment(
     }
     if (flags.ACK)
         tcp_hdr.setAck(tcp.rcv_nxt); // TODO: handle RST+ACK
-    tcp_hdr.window = std.mem.nativeToBig(u16, 0xFFFF - 1);
+    tcp_hdr.window = std.mem.nativeToBig(u16, tcp.rcv_wnd);
     tcp_hdr.writeCsum(
         sock.local_addr,
         sock.remote_addr,
@@ -460,7 +513,7 @@ fn sendSegment(
 
     tcp.snd_nxt +%= payload.len;
     if (flags.SYN)
-        tcp.snd_nxt +%= 1;
+        tcp.snd_nxt = tcp.iss +% 1;
     try krn.net.ipv4.ip.output(
         pkt,
         &hop,
@@ -470,6 +523,28 @@ fn sendSegment(
         sock.ttl,
         true
     );
+}
+
+fn checkSeg(tcp: *TCPSocket, tcp_hdr: *TCPHeader, seg_len: u32) bool {
+    const rcv_wnd = tcp.rcv_wnd;
+    const rcv_nxt = tcp.rcv_nxt;
+    const upper_limit = rcv_nxt +% rcv_wnd;
+    var valid: bool = false;
+    const seg_seq = tcp_hdr.getSeq();
+    if (seg_len == 0 and rcv_wnd == 0) {
+        if (seg_seq == tcp.rcv_nxt)
+            valid = true;
+    } else if (seg_len == 0 and rcv_wnd > 0) {
+        if (tcp.rcv_nxt >= seg_seq and seg_seq < upper_limit)
+            valid = true;
+    } else if (seg_len > 0 and rcv_wnd == 0) {
+    } else {
+        const seg_limit = seg_seq + seg_len - 1;
+        if ((tcp.rcv_nxt <= seg_seq   and seg_seq < upper_limit) or
+            (tcp.rcv_nxt <= seg_limit and seg_limit < upper_limit))
+            valid = true;
+    }
+    return valid;
 }
 
 pub fn receive(
@@ -484,6 +559,7 @@ pub fn receive(
         return;
 
     const tcp_hdr = try pkt.getPtr(TCPHeader);
+    const seg_len = tcp_len - tcp_hdr.getHeaderLen();
 
     lock.lock();
     const ip_sock = getLocked(
@@ -511,6 +587,9 @@ pub fn receive(
     }
     switch (tcp.tcp_state) {
         .SYN_SENT => {
+            // TODO: allow packets without ack
+            // and if only SYN is set, make the state
+            // SYN_RECV and send SYN-ACK.
             if (!flags.ACK)
                 return;
             if (tcp_hdr.getAck() != tcp.snd_nxt) {
@@ -523,17 +602,11 @@ pub fn receive(
                     ""
                 );
                 // TODO: stay in SYN_SENT once we retransmit the SYN
-                tcp.tcp_state = .CLOSE;
-                ip_sock.sock.lock.lock();
-                tcp.con_wq.wakeUpAll();
-                ip_sock.sock.lock.unlock();
+                tcp.setClosed();
                 return;
             }
             if (flags.RST) {
-                tcp.tcp_state = .CLOSE;
-                ip_sock.sock.lock.lock();
-                tcp.con_wq.wakeUpAll();
-                ip_sock.sock.lock.unlock();
+                tcp.setClosed();
                 return;
             }
             if (!flags.SYN)
@@ -559,12 +632,15 @@ pub fn receive(
             if (payload_len == 0 and !flags.FIN)
                 return;
 
-            if (tcp_hdr.getSeq() != tcp.rcv_nxt) {
+            const valid_seg = checkSeg(tcp, tcp_hdr, seg_len);
+            if (!valid_seg) {
                 // We drop packets that are not the next
                 // sequence we can accept so the peer can
                 // retransmit them. A possible improvement
                 // would be to do SACK and only wake up
                 // the reader if the range is filled.
+                if (flags.RST)
+                    return;
                 try sendSegment(
                     ip_sock,
                     .{ .ACK = true },
@@ -572,6 +648,14 @@ pub fn receive(
                     ""
                 );
                 return;
+            }
+
+            if (flags.RST) {
+                if (tcp_hdr.getSeq() == tcp.rcv_nxt) {
+                    tcp.setClosed();
+                } else {
+                    // TODO: Challenge ACK
+                }
             }
             tcp.rcv_nxt +%= @intCast(payload_len);
 
@@ -641,31 +725,15 @@ fn connect(
     self.remote_addr = addr_in.addr;
     self.remote_port = std.mem.bigToNative(u16, addr_in.port);
 
-    const pkt_len = krn.net.ethernet.ETH_HEADER_LEN
-        + krn.net.ipv4.IP_HEADER_LEN_IHL5 + TCP_HDR_LEN;
-    const pkt = krn.net.Netbuf.new(hop.dev, pkt_len) orelse
-        return krn.errors.PosixError.ENOMEM;
-    pkt.pos = pkt_len - TCP_HDR_LEN;
-    const tcp_hdr = try pkt.getPtr(TCPHeader);
-    tcp_hdr.* = TCPHeader.init(self.local_port, self.remote_port);
-    tcp_hdr.flags = @bitCast(TCPFlags{
-        .SYN = true,
-    });
-    tcp_hdr.setDataOffset(TCP_HDR_LEN / 4);
-    tcp_hdr.window = std.mem.nativeToBig(u16, 0xFFFF - 1);
-    tcp_hdr.setSeq(tcp.iss);
-    tcp_hdr.writeCsum(saddr, self.remote_addr, TCP_HDR_LEN);
-
     tcp.tcp_state = .SYN_SENT;
     tcp.snd_una = tcp.iss;
-    tcp.snd_nxt = tcp.iss + 1;
-    try krn.net.ipv4.ip.output(
-        pkt, &hop,
-        saddr,
-        self.remote_addr,
-        base.protocol,
-        self.ttl,
-        true
+    tcp.rcv_wnd = 65000;
+    errdefer tcp.tcp_state = .CLOSE;
+
+    try sendSegment(self,
+        .{ .SYN = true },
+        0,
+        ""
     );
     if (base.file.flags & krn.fs.file.O_NONBLOCK != 0)
         return krn.errors.PosixError.EINPROGRESS;
@@ -712,6 +780,8 @@ fn sendmsg(
         payload_len
     );
 
+
+    // TODO, add SO_ERROR and handle sleeping in send/recv
     try sendSegment(
         self,
         .{ .ACK = true },
@@ -727,9 +797,10 @@ fn recvmsg(
     msg: *krn.socket.MsgHdr,
     flags: u32
 ) !usize {
+    const tcp = TCPSocket.fromBase(base);
     _ = try msg.iovecs();
     const peek = flags & krn.socket.MSG_PEEK != 0;
-    const pkt = try base.recvPacket(flags);
+    const pkt = try tcp.recvPacket(flags);
 
     const data = pkt.data[pkt.pos..];
     const copied = msg.copyToIov(data) catch |err| {
