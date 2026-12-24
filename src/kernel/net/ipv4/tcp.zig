@@ -610,6 +610,8 @@ fn connect(
     if (self.local_port == 0) {
         errdefer lock.unlock();
         try bindLocked(self, saddr, 0);
+    } else {
+        self.local_addr = saddr;
     }
     lock.unlock();
 
