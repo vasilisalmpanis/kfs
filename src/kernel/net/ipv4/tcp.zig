@@ -396,13 +396,11 @@ fn sendSegment(
     sock: *IPv4Socket,
     flags: TCPFlags,
     rst_seq: u32,
-    saddr: u32,
     payload: []u8,
 ) !void {
     const tcp = TCPSocket.fromInet(sock);
     const hop = routing.lookup(sock.remote_addr) orelse
         return krn.errors.PosixError.EHOSTUNREACH;
-    const _saddr = if (saddr != 0) saddr else sock.local_addr;
 
     const pkt_len = krn.net.ethernet.ETH_HEADER_LEN
         + krn.net.ipv4.IP_HEADER_LEN_IHL5 + TCP_HDR_LEN + payload.len;
@@ -435,7 +433,7 @@ fn sendSegment(
         tcp_hdr.setAck(tcp.rcv_nxt); // TODO: handle RST+ACK
     tcp_hdr.window = std.mem.nativeToBig(u16, 0xFFFF - 1);
     tcp_hdr.writeCsum(
-        _saddr,
+        sock.local_addr,
         sock.remote_addr,
         @intCast(TCP_HDR_LEN + payload.len)
     );
@@ -446,7 +444,7 @@ fn sendSegment(
     try krn.net.ipv4.ip.output(
         pkt,
         &hop,
-        _saddr,
+        sock.local_addr,
         sock.remote_addr,
         sock.sock.protocol,
         sock.ttl,
@@ -501,7 +499,6 @@ pub fn receive(
                         ip_sock,
                         .{ .ACK = true },
                         0,
-                        0,
                         ""
                     );
                     tcp.tcp_state = .ESTABLISHED;
@@ -515,7 +512,6 @@ pub fn receive(
                 try sendSegment(
                     ip_sock,
                     .{ .RST = true },
-                    0,
                     0,
                     ""
                 );
@@ -544,7 +540,6 @@ pub fn receive(
                     ip_sock,
                     .{ .ACK = true },
                     0,
-                    0,
                     ""
                 );
                 return;
@@ -567,7 +562,6 @@ pub fn receive(
             try sendSegment(
                 ip_sock,
                 .{ .ACK = true },
-                0,
                 0,
                 ""
             );
@@ -678,38 +672,9 @@ fn sendmsg(
     const payload_len = iovecs[0].len;
     if (payload_len > std.math.maxInt(u16) - krn.net.ipv4.IP_HEADER_LEN_IHL5 - TCP_HDR_LEN)
         return krn.errors.PosixError.EMSGSIZE;
-    var dst_addr: u32 = undefined;
-    var dst_port: u16 = undefined;
-    var local_addr: u32 = undefined;
-    var local_port: u16 = undefined;
-    {
-        lock.lock();
-        defer lock.unlock();
 
-        if (msg.name) |name| {
-            if (msg.namelen < @sizeOf(krn.socket.sockaddr_in))
-                return krn.errors.PosixError.EINVAL;
-            const addr: *const krn.socket.sockaddr_in = @ptrCast(@alignCast(name));
-            if (addr.family != krn.socket.AF_INET)
-                return krn.errors.PosixError.EAFNOSUPPORT;
-            dst_addr = addr.addr;
-            dst_port = std.mem.bigToNative(u16, addr.port);
-        } else {
-            dst_addr = self.remote_addr;
-            dst_port = self.remote_port;
-        }
-        if (self.local_port == 0)
-            try bindLocked(self, 0, 0);
-        local_addr = self.local_addr;
-        local_port = self.local_port;
-    }
-
-    const next_hop = routing.lookup(dst_addr) orelse
+    const next_hop = routing.lookup(self.remote_addr) orelse
         return krn.errors.PosixError.EHOSTUNREACH;
-    const saddr = if (local_addr != 0) local_addr else @as(u32, @bitCast(
-        devinet.selectAddr(next_hop.dev, dst_addr) orelse
-            return krn.errors.PosixError.EADDRNOTAVAIL,
-    ));
 
     const headers_len = krn.net.ipv4.IP_HEADER_LEN_IHL5 + TCP_HDR_LEN;
     const pkt_payload_len = @min(
@@ -722,7 +687,6 @@ fn sendmsg(
         self,
         .{ .ACK = true },
         0,
-        saddr,
         payload[0..pkt_payload_len]
     );
 
