@@ -1317,13 +1317,13 @@ pub const kernel = struct {
                     tcp_state : kernel.net.ipv4.tcp.TCPState,
                     snd_nxt : u32= 0,
                     snd_una : u32= 0,
-                    snd_wnd : u32= 0,
+                    snd_wnd : u16= 0,
                     iss : u32= 0,
                     mss : u32= 536,
                     unacked_pkts : ?*kernel.net.netbuf.Netbuf= null,
                     timer : kernel.timer.Timer,
                     rcv_nxt : u32= 0,
-                    rcv_wnd : u32= 0,
+                    rcv_wnd : u16= 0,
                     irs : u32= 0,
                 };
 

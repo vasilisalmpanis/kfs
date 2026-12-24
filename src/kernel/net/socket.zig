@@ -307,7 +307,7 @@ pub const Socket = struct {
     pub fn dequeueNoLock(self: *Socket) ?*krn.net.Netbuf {
         if (!self.lock.isLocked())
             @panic("dequeue packet without locking");
-        
+
         if (self.pkt_list) |head| {
             if (head.lst.isEmpty()) {
                 self.pkt_list = null;
