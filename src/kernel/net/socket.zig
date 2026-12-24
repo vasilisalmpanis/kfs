@@ -80,6 +80,8 @@ pub const MSG_PEEK      : u32 = 0x02;
 pub const MSG_TRUNC     : u32 = 0x20;
 pub const MSG_DONTWAIT  : u32 = 0x40;
 
+const SENDMSG_SUPPORTED : u32 = MSG_DONTWAIT;
+
 pub const SOL_IP        : u32 = 0;
 pub const SOL_SOCKET    : u32 = 1;
 pub const SOL_TCP       : u32 = 6;
@@ -462,6 +464,9 @@ pub fn do_sendmsg(base: *krn.fs.File, msg: *MsgHdr, flags: u32) !usize {
         return krn.errors.PosixError.ENOTSOCK;
     if (msg.controllen > std.math.maxInt(i32))
         return krn.errors.PosixError.ENOBUFS;
+    const unsupported = flags & ~SENDMSG_SUPPORTED;
+    if (unsupported != 0)
+        krn.logger.WARN("sendmsg flags 0x{x} not supported!", .{unsupported});
     _ = try msg.iovecs();
     return try sock.ops.sendmsg(sock, msg, flags);
 }
