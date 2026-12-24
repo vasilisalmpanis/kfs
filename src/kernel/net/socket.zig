@@ -80,6 +80,8 @@ pub const MSG_PEEK      : u32 = 0x02;
 pub const MSG_TRUNC     : u32 = 0x20;
 pub const MSG_DONTWAIT  : u32 = 0x40;
 
+const SENDMSG_SUPPORTED : u32 = MSG_DONTWAIT;
+
 pub const SOL_IP        : u32 = 0;
 pub const SOL_SOCKET    : u32 = 1;
 pub const SOL_TCP       : u32 = 6;
@@ -253,6 +255,17 @@ pub const Socket = struct {
         self.rw_queue.wakeUpOne();
     }
 
+    pub fn requeueHead(self: *Socket, pkt: *krn.net.Netbuf) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+
+        pkt.lst.setup();
+        if (self.pkt_list) |head|
+            head.lst.addTail(&pkt.lst);
+        self.pkt_list = pkt;
+        self.rw_queue.wakeUpOne();
+    }
+
     pub fn recvPacket(self: *Socket, flags: u32) !*krn.net.Netbuf {
         self.lock.lock();
         while (true) {
@@ -294,7 +307,7 @@ pub const Socket = struct {
     pub fn dequeueNoLock(self: *Socket) ?*krn.net.Netbuf {
         if (!self.lock.isLocked())
             @panic("dequeue packet without locking");
-        
+
         if (self.pkt_list) |head| {
             if (head.lst.isEmpty()) {
                 self.pkt_list = null;
@@ -451,6 +464,9 @@ pub fn do_sendmsg(base: *krn.fs.File, msg: *MsgHdr, flags: u32) !usize {
         return krn.errors.PosixError.ENOTSOCK;
     if (msg.controllen > std.math.maxInt(i32))
         return krn.errors.PosixError.ENOBUFS;
+    const unsupported = flags & ~SENDMSG_SUPPORTED;
+    if (unsupported != 0)
+        krn.logger.WARN("sendmsg flags 0x{x} not supported!", .{unsupported});
     _ = try msg.iovecs();
     return try sock.ops.sendmsg(sock, msg, flags);
 }

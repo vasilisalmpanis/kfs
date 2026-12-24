@@ -6,6 +6,7 @@ const std = @import("std");
 const routing = @import("route.zig");
 const raw = @import("raw.zig");
 const udp = @import("udp.zig");
+const tcp = @import("tcp.zig");
 
 const devinet = @import("./dev.zig");
 pub const IPv4Dev = devinet.IPv4Dev;
@@ -41,6 +42,15 @@ pub const inet_family = krn.socket.ProtocolFamily {
 
 
 fn inet_create(socket_type: u16, protocol: u8) !*krn.socket.Socket {
+    if (socket_type == krn.socket.SOCK_STREAM) {
+        if (
+            protocol != krn.net.ipv4.IPPROTO_TCP
+            and protocol != krn.net.ipv4.IPPROTO_IP
+        )
+            return krn.errors.PosixError.EINVAL;
+        return tcp.create();
+    }
+
     const socket = krn.mm.kmalloc(IPv4Socket) orelse
         return krn.errors.PosixError.ENOMEM;
     errdefer krn.mm.kfree(socket);
@@ -61,6 +71,7 @@ fn inet_create(socket_type: u16, protocol: u8) !*krn.socket.Socket {
             socket.sock.ops = &udp.inet_udp_ops;
         },
         else => {
+            return krn.errors.PosixError.EAFNOSUPPORT;
             // TODO: other types
         },
     }

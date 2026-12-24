@@ -1310,6 +1310,43 @@ pub const kernel = struct {
             pub const udp = struct {
             };
 
+            pub const tcp = struct {
+                pub const TCPSocket = struct {
+                    inet : kernel.net.ipv4.af_inet.IPv4Socket,
+                    con_wq : kernel.wq.WaitQueueHead,
+                    tcp_state : kernel.net.ipv4.tcp.TCPState,
+                    snd_nxt : u32= 0,
+                    snd_una : u32= 0,
+                    snd_wnd : u16= 0,
+                    iss : u32= 0,
+                    mss : u32= 536,
+                    unacked_pkts : ?*kernel.net.netbuf.Netbuf= null,
+                    timer : kernel.timer.Timer,
+                    rcv_nxt : u32= 0,
+                    rcv_wnd : u16= 0,
+                    irs : u32= 0,
+                };
+
+                pub const TCPState = enum(u16) {
+                    ESTABLISHED = 0,
+                    SYN_SENT = 1,
+                    SYN_RECV = 2,
+                    FIN_WAIT1 = 3,
+                    FIN_WAIT2 = 4,
+                    TIME_WAIT = 5,
+                    CLOSE = 6,
+                    CLOSE_WAIT = 7,
+                    LAST_ACK = 8,
+                    LISTEN = 9,
+                    CLOSING = 10,
+                    NEW_SYN_RECV = 11,
+                    BOUND_INACTIVE = 12,
+                    MAX_STATES = 13,
+                };
+
+
+            };
+
             pub const ip = struct {
                 pub const IPFlags = packed struct {
                     MF : bool= false,
@@ -2041,6 +2078,9 @@ pub const kernel = struct {
         };
 
         pub const affinity = struct {
+        };
+
+        pub const flock = struct {
         };
 
     };
