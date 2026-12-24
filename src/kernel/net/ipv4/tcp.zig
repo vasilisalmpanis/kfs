@@ -1,3 +1,20 @@
+// TCP state machine
+//
+// switch (state):
+//   SYN_SENT:
+//     if !ACK:                 drop
+//     if seg.ack != snd_nxt:
+//       if RST:                drop
+//       send RST(seq = seg.ack), -> CLOSE
+//     if RST:                  -> CLOSE
+//     if !SYN:                 drop
+//     rcv_nxt = seg.seq + 1
+//     send ACK, -> ESTABLISHED
+//
+//   ESTABLISHED:
+//     if data:                 rcv_nxt += len, queue data, send ACK
+//     TODO
+
 const std = @import("std");
 const krn = @import("../../main.zig");
 const routing = @import("route.zig");
@@ -86,7 +103,10 @@ pub const TCPSocket = struct {
             remaining_ms = timeout_ms - slept_ms;
             base.lock.lock();
         }
+        const state = self.tcp_state;
         base.lock.unlock();
+        if (state == .CLOSE)
+            return krn.errors.PosixError.ECONNREFUSED;
     }
 };
 
@@ -491,36 +511,45 @@ pub fn receive(
     }
     switch (tcp.tcp_state) {
         .SYN_SENT => {
-            if (tcp_hdr.getAck() == tcp.snd_nxt) {
-                if (flags.SYN and flags.ACK) {
-                    tcp.irs = tcp_hdr.getSeq();
-                    tcp.rcv_nxt = tcp.irs +% 1;
-                    try sendSegment(
-                        ip_sock,
-                        .{ .ACK = true },
-                        0,
-                        ""
-                    );
-                    tcp.tcp_state = .ESTABLISHED;
-                    ip_sock.sock.lock.lock();
-                    tcp.con_wq.wakeUpAll();
-                    ip_sock.sock.lock.unlock();
-                    return ;
-                }
-            }
-            if (flags.ACK and !flags.RST) {
+            if (!flags.ACK)
+                return;
+            if (tcp_hdr.getAck() != tcp.snd_nxt) {
+                if (flags.RST)
+                    return;
                 try sendSegment(
                     ip_sock,
                     .{ .RST = true },
-                    0,
+                    tcp_hdr.getAck(),
                     ""
                 );
+                // TODO: stay in SYN_SENT once we retransmit the SYN
                 tcp.tcp_state = .CLOSE;
                 ip_sock.sock.lock.lock();
                 tcp.con_wq.wakeUpAll();
                 ip_sock.sock.lock.unlock();
-                return ;
+                return;
             }
+            if (flags.RST) {
+                tcp.tcp_state = .CLOSE;
+                ip_sock.sock.lock.lock();
+                tcp.con_wq.wakeUpAll();
+                ip_sock.sock.lock.unlock();
+                return;
+            }
+            if (!flags.SYN)
+                return;
+            tcp.irs = tcp_hdr.getSeq();
+            tcp.rcv_nxt = tcp.irs +% 1;
+            try sendSegment(
+                ip_sock,
+                .{ .ACK = true },
+                0,
+                ""
+            );
+            tcp.tcp_state = .ESTABLISHED;
+            ip_sock.sock.lock.lock();
+            tcp.con_wq.wakeUpAll();
+            ip_sock.sock.lock.unlock();
         },
         .ESTABLISHED => {
             const hdr_len = tcp_hdr.getHeaderLen();
