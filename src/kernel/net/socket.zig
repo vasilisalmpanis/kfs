@@ -89,6 +89,7 @@ pub const SOL_ICMPV6    : u32 = 58;
 pub const SOL_SCTP      : u32 = 132;
 pub const SOL_UDPLITE   : u32 = 136;
 pub const SOL_RAW       : u32 = 255;
+pub const SOL_PACKET    : u32 = 263;
 
 pub const SO_BROADCAST  : i32 = 6;
 
@@ -111,7 +112,24 @@ pub const sockaddr_in = extern struct {
     zero: [8]u8 = @splat(0),
 };
 
+pub const sockaddr_ll = extern struct {
+    family: u16 = AF_PACKET,
+    protocol: u16, // big endian
+    ifindex: i32,
+    hatype: u16,
+    pkttype: u8,
+    halen: u8,
+    addr: [8]u8,
+};
+
 pub const UIO_MAXIOV: usize = 1024;
+
+pub fn iovLen(iovecs: []const IoVec) usize {
+    var total: usize = 0;
+    for (iovecs) |iov|
+        total +|= iov.len;
+    return total;
+}
 
 // https://elixir.bootlin.com/linux/v7.3.1/source/include/linux/socket.h#L97
 pub const MsgHdr = extern struct {

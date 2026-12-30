@@ -146,6 +146,33 @@ fn setBroadcast(net_dev: *kernel.net.dev.NetDevice, ifa: *IPv4Dev, brd: [4]u8) !
     };
 }
 
+fn setNetMask(net_dev: *kernel.net.dev.NetDevice, ifa: *IPv4Dev, mask: u32) !void {
+    if (!route.validMask(mask))
+        return kernel.errors.PosixError.EINVAL;
+    if (ifa.mask == mask)
+        return;
+
+    const old_mask = ifa.mask;
+    const old_brd = ifa.broadcast;
+    net_dev.delIP(ifa);
+    delIfaRoutes(net_dev, ifa);
+
+    ifa.mask = mask;
+
+    if (net_dev.flags & uif.IFF_BROADCAST != 0 and
+        std.mem.eql(u8, &old_brd, &calcBroadcast(ifa.ip, old_mask)))
+        ifa.broadcast = calcBroadcast(ifa.ip, mask);
+
+    addIfaRoutes(net_dev, ifa) catch |err| {
+        ifa.mask = old_mask;
+        ifa.broadcast = old_brd;
+        addIfaRoutes(net_dev, ifa) catch {};
+        net_dev.addIP(ifa);
+        return err;
+    };
+    net_dev.addIP(ifa);
+}
+
 pub fn setAddr(
     net_dev: *kernel.net.dev.NetDevice,
     ifa: ?*IPv4Dev,
@@ -233,6 +260,7 @@ pub fn devinetIoctl(op: u32, data: usize) !u32 {
         uif.SIOCGIFBRDADDR => putAddr(sin, found.broadcast),
         uif.SIOCGIFNETMASK => putAddr(sin, @bitCast(found.mask)),
         uif.SIOCSIFBRDADDR => try setBroadcast(net_dev, found, in_addr),
+        uif.SIOCSIFNETMASK => try setNetMask(net_dev, found, @bitCast(in_addr)),
         else => return kernel.errors.PosixError.ENOTTY,
     }
     return 0;
