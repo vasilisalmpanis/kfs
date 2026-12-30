@@ -2334,6 +2334,7 @@ pub const drivers = struct {
             pub const ATADrive = struct {
                 name : [41]u8,
                 channel : std.storage.ata.ChannelType,
+                chan : *std.storage.ata.Channel,
                 io_base : u16= 0,
                 ctrl_base : u16= 0,
                 bmide_base : u16= 0,
@@ -2345,16 +2346,11 @@ pub const drivers = struct {
                 lba48 : u64= 0,
                 drive : u8= 0,
                 irq_enabled : bool= false,
-                prdt_phys : u32= 0,
-                prdt_virt : u32= 0,
-                dma_buff_phys : u32= 0,
-                dma_buff_virt : u32= 0,
+                dma : std.storage.ata.DMABuffer,
                 dma_initialized : bool= false,
                 partitions : std.array_list.Aligned(*std.storage.partitions.Partition, null),
             };
 
-            pub extern fn ata_primary(?*anyopaque)void;
-            pub extern fn ata_secondary(?*anyopaque)void;
             pub const Iterator = struct {
                 drives : *const std.array_list.Aligned(*drivers.storage.ata.ATADrive, null),
                 current : u32,

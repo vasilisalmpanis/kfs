@@ -257,6 +257,50 @@ const Channel = struct {
         self.queue.setup();
     }
 
+    fn submitAndWait(self: *Channel, req: *Request) !void {
+        var state = self.lock.lock_irq_disable();
+        self.queue.addTail(&req.list);
+        self.startNext();
+
+        while (!req.isDone()) {
+            req.wq.waitAndUnlock(false, 0, &self.lock, state);
+            state = self.lock.lock_irq_disable();
+        }
+        const status = req.status;
+        self.lock.unlock_irq_enable(state);
+
+        if (status != .ATA_STATUS_COMPLETE)
+            return kernel.errors.PosixError.EIO;
+    }
+
+    // Should be called with lock held
+    fn complete(self: *Channel) void {
+        const req = self.current orelse return;
+        const bm_status = arch.io.inb(self.bmide_base + BMIDE_STATUS);
+        if (bm_status & BMIDE_STATUS_INTERRUPT == 0)
+            return;
+
+        const ata_status = req.drive.ataReadReg(ATA_REG_STATUS);
+        arch.io.outb(self.bmide_base + BMIDE_COMMAND, 0);
+        arch.io.outb(self.bmide_base + BMIDE_STATUS, bm_status | 0x06);
+
+        if (bm_status & BMIDE_STATUS_ERROR != 0 or
+            ata_status & (ATA_SR_ERR | ATA_SR_DF) != 0
+        ) {
+            kernel.logger.ERROR(
+                "DMA transfer error. BMIDE: 0x{X}, ATA: 0x{X}",
+                .{bm_status, ata_status}
+            );
+            req.status = .ATA_STATUS_ERROR;
+        } else {
+            req.status = .ATA_STATUS_COMPLETE;
+        }
+
+        self.current = null;
+        self.startNext();
+        req.wq.wakeUpOne();
+    }
+
     // Should be called with lock held
     fn startNext(self: *Channel) void {
         while (self.current == null and !self.queue.isEmpty()) {
@@ -608,12 +652,11 @@ pub const ATADrive = struct {
 
 var ide_buf: [*]u16 = undefined;
 
-pub fn ata_primary(_: ?*anyopaque) callconv(.c) void {
-    // kernel.logger.DEBUG("primary\n", .{});
-}
-
-pub fn ata_secondary(_: ?*anyopaque) callconv(.c) void {
-    kernel.logger.DEBUG("secondary\n", .{});
+fn ata_interrupt(arg: ?*anyopaque) callconv(.c) void {
+    const channel: *Channel = @ptrCast(@alignCast(arg.?));
+    const state = channel.lock.lock_irq_disable();
+    defer channel.lock.unlock_irq_enable(state);
+    channel.complete();
 }
 
 fn ideSelectChannel(ch_type: ChannelType) void {
@@ -657,8 +700,8 @@ fn ata_identify(ch_type: ChannelType) u8 {
     }
     irq.registerHandler(
         ch_type.getIRQ(),
-        if (ch_type.isPrimary()) ata_primary else ata_secondary,
-        null
+        ata_interrupt,
+        &channels[ch_type.getBus()]
     );
     return 1;
 }
