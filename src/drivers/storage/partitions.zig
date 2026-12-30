@@ -89,7 +89,7 @@ pub fn parsePartitionTable(drive: *ata.ATADrive) !void {
     var mbr_buff: [16]u8 align(4) = @splat(0);
     @memcpy(
         mbr_buff[0..16],
-        @as([*]u8, @ptrFromInt(drive.dma_buff_virt + 0x1BE))
+        @as([*]u8, @ptrFromInt(drive.dma.virt + 0x1BE))
     );
     const mbr: *MasterBootRecord = @ptrCast(&mbr_buff);
     krn.logger.DEBUG("MBR of {s}: {any}\n", .{drive.name, mbr.*});
@@ -97,7 +97,7 @@ pub fn parsePartitionTable(drive: *ata.ATADrive) !void {
         return ;
     if (mbr.os_type == GPT_Prot) {
         try drive.readSectorsDMA(mbr.starting_LBA, 1);
-        const header: *GPTTableHeader =  @ptrFromInt(drive.dma_buff_virt);
+        const header: *GPTTableHeader =  @ptrFromInt(drive.dma.virt);
 
         // TO DO: fix GUID
         var guid_buf: [40]u8 = undefined;
@@ -121,7 +121,7 @@ pub fn parsePartitionTable(drive: *ata.ATADrive) !void {
                     offset = 0;
                 }
                 defer offset += entry_size;
-                const part_entry: *GPTEntry = @ptrFromInt(drive.dma_buff_virt + offset);
+                const part_entry: *GPTEntry = @ptrFromInt(drive.dma.virt + offset);
                 if (part_entry.isEmpty())
                     continue;
                 part_num += 1;

@@ -133,7 +133,7 @@ const ATA_Status = enum(u8) {
     ATA_STATUS_TIMEOUT
 };
 
-const PRDEntry = struct {
+const PRDEntry = extern struct {
     phys: u32,
     size: u16,
     reserved: u8,
@@ -145,6 +145,16 @@ const DMABuffer = struct {
     prdt_virt: usize,
     phys: usize,
     virt: usize,
+
+    pub fn fillPRDT(self: *const DMABuffer, size: u16) void {
+        const prdt: *PRDEntry = @ptrFromInt(self.prdt_virt);
+        prdt.* = .{
+            .phys = @intCast(self.phys),
+            .size = size,
+            .reserved = 0,
+            .eot = 0x80,
+        };
+    }
 };
 
 const Request = struct {
@@ -274,10 +284,7 @@ pub const ATADrive = struct {
     irq_enabled: bool = false,
 
     // DMA
-    prdt_phys: usize = 0,
-    prdt_virt: usize = 0,
-    dma_buff_phys: usize = 0,
-    dma_buff_virt: usize = 0,
+    dma: DMABuffer = undefined,
     dma_initialized: bool = false,
 
     partitions: std.ArrayList(*part.Partition) = undefined,
@@ -346,16 +353,12 @@ pub const ATADrive = struct {
         }
         kernel.mm.mem_lock.unlock_irq_enable(lock_state);
 
-        self.prdt_phys = phys;
-        self.prdt_virt = virt;
-        self.dma_buff_phys = buff_phys;
-        self.dma_buff_virt = buff_virt;
-
-        const prdt: *PRDEntry = @ptrFromInt(virt);
-        prdt.phys = buff_phys;
-        prdt.size = 8 * kernel.mm.PAGE_SIZE;
-        prdt.reserved = 0;
-        prdt.eot = 0x80;
+        self.dma = .{
+            .prdt_phys = phys,
+            .prdt_virt = virt,
+            .phys = buff_phys,
+            .virt = buff_virt,
+        };
 
         const status = arch.io.inb(self.bmide_base + BMIDE_STATUS);
         arch.io.outb(self.bmide_base + BMIDE_STATUS, status | 0x06);
@@ -431,9 +434,8 @@ pub const ATADrive = struct {
             return;
         }
 
-        const prdt: *PRDEntry = @ptrFromInt(self.prdt_virt);
         const transfer_size = @as(u16, if (num_sectors == 0) 64 else num_sectors) * 512;
-        prdt.size = transfer_size;
+        self.dma.fillPRDT(transfer_size);
 
         const status = arch.io.inb(self.bmide_base + BMIDE_STATUS);
         arch.io.outb(self.bmide_base + BMIDE_STATUS, status | 0x06);
@@ -463,9 +465,8 @@ pub const ATADrive = struct {
             return;
         }
 
-        const prdt: *PRDEntry = @ptrFromInt(self.prdt_virt);
         const transfer_size = @as(u16, if (num_sectors == 0) 256 else num_sectors) * 512;
-        prdt.size = transfer_size;
+        self.dma.fillPRDT(transfer_size);
 
         const status = arch.io.inb(self.bmide_base + BMIDE_STATUS);
         arch.io.outb(self.bmide_base + BMIDE_STATUS, status | 0x06);
@@ -504,7 +505,7 @@ pub const ATADrive = struct {
                 self.stopDMA();
                 arch.io.outb(self.bmide_base + BMIDE_STATUS, bmide_status | BMIDE_STATUS_INTERRUPT);
                 self.delay();
-                // const sector: []const u8 = @as([*]u8, @ptrFromInt(self.dma_buff_virt))[0..512];
+                // const sector: []const u8 = @as([*]u8, @ptrFromInt(self.dma.virt))[0..512];
                 // if (!std.mem.allEqual(u8, sector, 0)) {
                 //     kernel.logger.INFO("DATA: {s}", .{sector});
                 // }
@@ -543,7 +544,7 @@ pub const ATADrive = struct {
         const status = arch.io.inb(self.bmide_base + BMIDE_STATUS);
         arch.io.outb(self.bmide_base + BMIDE_STATUS, status | 0x06);
         arch.io.outb(self.bmide_base + BMIDE_COMMAND, 0x00);
-        arch.io.outl(self.bmide_base + BMIDE_PRDT_ADDR, self.prdt_phys);
+        arch.io.outl(self.bmide_base + BMIDE_PRDT_ADDR, self.dma.prdt_phys);
     }
 
     fn selectDeviceLBA(self: *const ATADrive, lba: u32) void {
@@ -888,7 +889,7 @@ fn ata_read(file: *kernel.fs.File, buff: [*]u8, size: usize) !usize {
         const sectors_to_read: u8 = @intCast((to_read + offset) / ATADrive.SECTOR_SIZE);
         try ata_dev.readSectorsDMA(lba, sectors_to_read);
 
-        const dma_buf: [*]u8 = @ptrFromInt(ata_dev.dma_buff_virt);
+        const dma_buf: [*]u8 = @ptrFromInt(ata_dev.dma.virt);
         @memcpy(buff[0.._size], dma_buf[offset..offset + _size]);
 
         file.pos += _size;
@@ -922,7 +923,7 @@ fn ata_write(file: *kernel.fs.File, buff: [*]const u8, size: usize) !usize {
         if (size < to_write)
             to_write = @intCast(size);
         try ata_dev.readSectorsDMA(lba, 1);
-        const dma_buf: [*]u8 = @ptrFromInt(ata_dev.dma_buff_virt);
+        const dma_buf: [*]u8 = @ptrFromInt(ata_dev.dma.virt);
         @memcpy(dma_buf[offset..offset + to_write], buff[0..to_write]);
         try ata_dev.writeSectorsDMA(lba, 1);
         return to_write;
