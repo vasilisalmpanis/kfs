@@ -231,11 +231,31 @@ const ChannelType = enum {
     }
 };
 
+const Channel = struct {
+    lock: kernel.Spinlock = kernel.Spinlock.init(),
+    queue: lst.ListHead = lst.ListHead.init(),
+    current: ?*Request = null,
+
+    io_base: u16 = 0,
+    ctrl_base: u16 = 0,
+    bmide_base: u16 = 0,
+
+    pub fn setup(self: *Channel, ch_type: ChannelType, bmide_base: u16) void {
+        self.io_base = ch_type.getIOReg();
+        self.ctrl_base = ch_type.getStatusReg();
+        self.bmide_base = bmide_base + ch_type.getBMIDEOffset();
+        self.queue.setup();
+    }
+};
+
+var channels: [2]Channel = .{ .{}, .{} };
+
 var current_channel: ChannelType = .PRIMARY_MASTER;
 
 pub const ATADrive = struct {
     name: [41]u8 = @splat(0),
     channel: ChannelType = .PRIMARY_MASTER,
+    chan: *Channel,
 
     io_base: u16 = 0,
     ctrl_base: u16 = 0,
@@ -275,6 +295,7 @@ pub const ATADrive = struct {
     ) ?ATADrive {
         var drv = ATADrive{
             .channel = ch_type,
+            .chan = &channels[ch_type.getBus()],
             .io_base = ch_type.getIOReg(),
             .ctrl_base = ch_type.getStatusReg(),
             .bmide_base = bmide_base + ch_type.getBMIDEOffset(),
@@ -742,6 +763,9 @@ pub fn ata_init(pci_device: *pci.PCIDevice) void {
             return;
         };
         pci_device.dev.data = @ptrCast(manager);
+        const bmide_base: u16 = @truncate(pci_device.bar4 & 0xFFF0);
+        channels[ATA_PRIMARY].setup(.PRIMARY_MASTER, bmide_base);
+        channels[ATA_SECONDARY].setup(.SECONDARY_MASTER, bmide_base);
         inline for (std.meta.tags(ChannelType)) |channel| {
             if (ata_probe_channel(
                 channel,
