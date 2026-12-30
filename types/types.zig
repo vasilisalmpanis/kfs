@@ -2348,7 +2348,6 @@ pub const drivers = struct {
                 irq_enabled : bool= false,
                 dma : std.storage.ata.DMABuffer,
                 dma_lock : kernel.Mutex,
-                dma_initialized : bool= false,
                 partitions : std.array_list.Aligned(*std.storage.partitions.Partition, null),
             };
 
