@@ -85,7 +85,10 @@ const GPTEntry = extern struct {
 
 
 pub fn parsePartitionTable(drive: *ata.ATADrive) !void {
-    try drive.readSectorsDMA(0, 1);
+    drive.dma_lock.lock();
+    defer drive.dma_lock.unlock();
+
+    try drive.transfer(.ATA_OP_READ, 0, 1);
     var mbr_buff: [16]u8 align(4) = @splat(0);
     @memcpy(
         mbr_buff[0..16],
@@ -96,7 +99,7 @@ pub fn parsePartitionTable(drive: *ata.ATADrive) !void {
     if (mbr.os_type == 0)
         return ;
     if (mbr.os_type == GPT_Prot) {
-        try drive.readSectorsDMA(mbr.starting_LBA, 1);
+        try drive.transfer(.ATA_OP_READ, mbr.starting_LBA, 1);
         const header: *GPTTableHeader =  @ptrFromInt(drive.dma.virt);
 
         // TO DO: fix GUID
@@ -112,12 +115,12 @@ pub fn parsePartitionTable(drive: *ata.ATADrive) !void {
             var offset: u32 = 0;
             const entry_size: u32 = header.part_entry_size;
             const part_count = header.part_entry_count;
-            try drive.readSectorsDMA(@intCast(curr_lba), 1);
+            try drive.transfer(.ATA_OP_READ, @intCast(curr_lba), 1);
             var part_num: u32 = 0;
             for (0..part_count) |_| {
                 if (offset >= ata.ATADrive.SECTOR_SIZE) {
                     curr_lba += 1;
-                    try drive.readSectorsDMA(@intCast(curr_lba), 1);
+                    try drive.transfer(.ATA_OP_READ, @intCast(curr_lba), 1);
                     offset = 0;
                 }
                 defer offset += entry_size;

@@ -378,6 +378,7 @@ pub const ATADrive = struct {
 
     // DMA
     dma: DMABuffer = undefined,
+    dma_lock: kernel.Mutex = kernel.Mutex.init(),
     dma_initialized: bool = false,
 
     partitions: std.ArrayList(*part.Partition) = undefined,
@@ -549,6 +550,14 @@ pub const ATADrive = struct {
         self.delay();
         try self.waitDMA();
         return;
+    }
+
+    // Should be called with dma_lock held, until the caller
+    // is done with the DMA buffer
+    pub fn transfer(self: *ATADrive, op: ATA_Operation, lba: u32, sectors: u8) !void {
+        var req: Request = undefined;
+        req.setup(self, op, lba, sectors, &self.dma);
+        try self.chan.submitAndWait(&req);
     }
 
     pub fn readSectorsDMA(self: *const ATADrive, lba: u32, num_sectors: u8) !void {
@@ -979,7 +988,10 @@ fn ata_read(file: *kernel.fs.File, buff: [*]u8, size: usize) !usize {
         }
         const offset: u32 = @as(u32, @intCast(file.pos)) % ATADrive.SECTOR_SIZE;
         const sectors_to_read: u8 = @intCast((to_read + offset) / ATADrive.SECTOR_SIZE);
-        try ata_dev.readSectorsDMA(lba, sectors_to_read);
+
+        ata_dev.dma_lock.lock();
+        defer ata_dev.dma_lock.unlock();
+        try ata_dev.transfer(.ATA_OP_READ, lba, sectors_to_read);
 
         const dma_buf: [*]u8 = @ptrFromInt(ata_dev.dma.virt);
         @memcpy(buff[0.._size], dma_buf[offset..offset + _size]);
@@ -1014,10 +1026,13 @@ fn ata_write(file: *kernel.fs.File, buff: [*]const u8, size: usize) !usize {
 
         if (size < to_write)
             to_write = @intCast(size);
-        try ata_dev.readSectorsDMA(lba, 1);
+
+        ata_dev.dma_lock.lock();
+        defer ata_dev.dma_lock.unlock();
+        try ata_dev.transfer(.ATA_OP_READ, lba, 1);
         const dma_buf: [*]u8 = @ptrFromInt(ata_dev.dma.virt);
         @memcpy(dma_buf[offset..offset + to_write], buff[0..to_write]);
-        try ata_dev.writeSectorsDMA(lba, 1);
+        try ata_dev.transfer(.ATA_OP_WRITE, lba, 1);
         return to_write;
     }
     return 0;

@@ -816,7 +816,7 @@ pub const kernel = struct {
                 brk_start : u32= 0,
                 brk : u32= 0,
                 vas : u32= 0,
-                lock : kernel.Spinlock,
+                lock : kernel.Mutex,
                 vmas : ?*kernel.mm.proc_mm.VMA= null,
                 cpus_cores : std.atomic.Value(u32),
                 ref : kernel.RefCount,
@@ -2347,6 +2347,7 @@ pub const drivers = struct {
                 drive : u8= 0,
                 irq_enabled : bool= false,
                 dma : std.storage.ata.DMABuffer,
+                dma_lock : kernel.Mutex,
                 dma_initialized : bool= false,
                 partitions : std.array_list.Aligned(*std.storage.partitions.Partition, null),
             };
