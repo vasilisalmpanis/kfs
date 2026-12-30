@@ -140,6 +140,54 @@ const PRDEntry = struct {
     eot: u8,
 };
 
+const DMABuffer = struct {
+    prdt_phys: usize,
+    prdt_virt: usize,
+    phys: usize,
+    virt: usize,
+};
+
+const Request = struct {
+    list: lst.ListHead,
+    wq: kernel.wq.WaitQueueHead,
+    status: ATA_Status,
+
+    drive: *const ATADrive,
+    op: ATA_Operation,
+    lba: u32,
+    sectors: u8,
+    dma: *DMABuffer,
+
+    pub fn setup(
+        self: *Request,
+        drive: *const ATADrive,
+        op: ATA_Operation,
+        lba: u32,
+        sectors: u8,
+        dma: *DMABuffer,
+    ) void {
+        self.* = .{
+            .list = lst.ListHead.init(),
+            .wq = kernel.wq.WaitQueueHead.init(),
+            .status = .ATA_STATUS_IDLE,
+            .drive = drive,
+            .op = op,
+            .lba = lba,
+            .sectors = sectors,
+            .dma = dma,
+        };
+        self.list.setup();
+        self.wq.setup();
+    }
+
+    pub fn isDone(self: *const Request) bool {
+        return switch (self.status) {
+            .ATA_STATUS_IDLE, .ATA_STATUS_BUSY => false,
+            else => true,
+        };
+    }
+};
+
 const ChannelType = enum {
     PRIMARY_MASTER,
     PRIMARY_SLAVE,
