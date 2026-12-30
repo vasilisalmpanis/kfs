@@ -256,6 +256,55 @@ const Channel = struct {
         self.bmide_base = bmide_base + ch_type.getBMIDEOffset();
         self.queue.setup();
     }
+
+    // Should be called with lock held
+    fn startNext(self: *Channel) void {
+        while (self.current == null and !self.queue.isEmpty()) {
+            const req = self.queue.next.?.entry(Request, "list");
+            req.list.del();
+            req.list.setup();
+
+            if (self.issue(req)) {
+                self.current = req;
+            } else {
+                req.status = .ATA_STATUS_ERROR;
+                req.wq.wakeUpOne();
+            }
+        }
+    }
+
+    fn issue(self: *Channel, req: *Request) bool {
+        const drive = req.drive;
+        const is_read = req.op == .ATA_OP_READ;
+        const bm_dir: u8 = if (is_read) BMIDE_CMD_READ else 0;
+        const cmd: u8 = if (is_read) ATA_CMD_READ_DMA else ATA_CMD_WRITE_DMA;
+
+        drive.ataWriteReg(
+            ATA_REG_HDDEVSEL,
+            drive.device_cmd | @as(u8, @truncate((req.lba >> 24) & 0x0F))
+        );
+        drive.delay();
+        if (!drive.waitReady()) {
+            kernel.logger.ERROR("Drive not ready", .{});
+            return false;
+        }
+
+        req.dma.fillPRDT(@as(u16, req.sectors) * ATADrive.SECTOR_SIZE);
+        const status = arch.io.inb(self.bmide_base + BMIDE_STATUS);
+        arch.io.outb(self.bmide_base + BMIDE_STATUS, status | 0x06);
+        arch.io.outb(self.bmide_base + BMIDE_COMMAND, bm_dir);
+        arch.io.outl(self.bmide_base + BMIDE_PRDT_ADDR, req.dma.prdt_phys);
+
+        drive.ataWriteReg(ATA_REG_SECCOUNT0, req.sectors);
+        drive.ataWriteReg(ATA_REG_LBA0, @truncate(req.lba));
+        drive.ataWriteReg(ATA_REG_LBA1, @truncate(req.lba >> 8));
+        drive.ataWriteReg(ATA_REG_LBA2, @truncate(req.lba >> 16));
+
+        req.status = .ATA_STATUS_BUSY;
+        arch.io.outb(self.bmide_base + BMIDE_COMMAND, bm_dir | BMIDE_CMD_START);
+        drive.ataWriteReg(ATA_REG_COMMAND, cmd);
+        return true;
+    }
 };
 
 var channels: [2]Channel = .{ .{}, .{} };
