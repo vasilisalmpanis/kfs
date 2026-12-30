@@ -133,11 +133,69 @@ const ATA_Status = enum(u8) {
     ATA_STATUS_TIMEOUT
 };
 
-const PRDEntry = struct {
+const PRDEntry = extern struct {
     phys: u32,
     size: u16,
     reserved: u8,
     eot: u8,
+};
+
+const DMABuffer = struct {
+    prdt_phys: usize,
+    prdt_virt: usize,
+    phys: usize,
+    virt: usize,
+
+    pub fn fillPRDT(self: *const DMABuffer, size: u16) void {
+        const prdt: *PRDEntry = @ptrFromInt(self.prdt_virt);
+        prdt.* = .{
+            .phys = @intCast(self.phys),
+            .size = size,
+            .reserved = 0,
+            .eot = 0x80,
+        };
+    }
+};
+
+const Request = struct {
+    list: lst.ListHead,
+    wq: kernel.wq.WaitQueueHead,
+    status: ATA_Status,
+
+    drive: *const ATADrive,
+    op: ATA_Operation,
+    lba: u32,
+    sectors: u8,
+    dma: *DMABuffer,
+
+    pub fn setup(
+        self: *Request,
+        drive: *const ATADrive,
+        op: ATA_Operation,
+        lba: u32,
+        sectors: u8,
+        dma: *DMABuffer,
+    ) void {
+        self.* = .{
+            .list = lst.ListHead.init(),
+            .wq = kernel.wq.WaitQueueHead.init(),
+            .status = .ATA_STATUS_IDLE,
+            .drive = drive,
+            .op = op,
+            .lba = lba,
+            .sectors = sectors,
+            .dma = dma,
+        };
+        self.list.setup();
+        self.wq.setup();
+    }
+
+    pub fn isDone(self: *const Request) bool {
+        return switch (self.status) {
+            .ATA_STATUS_IDLE, .ATA_STATUS_BUSY => false,
+            else => true,
+        };
+    }
 };
 
 const ChannelType = enum {
@@ -183,11 +241,122 @@ const ChannelType = enum {
     }
 };
 
-var current_channel: ChannelType = .PRIMARY_MASTER;
+const Channel = struct {
+    lock: kernel.Spinlock = kernel.Spinlock.init(),
+    queue: lst.ListHead = lst.ListHead.init(),
+    current: ?*Request = null,
+
+    io_base: u16 = 0,
+    ctrl_base: u16 = 0,
+    bmide_base: u16 = 0,
+
+    pub fn setup(self: *Channel, ch_type: ChannelType, bmide_base: u16) void {
+        self.io_base = ch_type.getIOReg();
+        self.ctrl_base = ch_type.getStatusReg();
+        self.bmide_base = bmide_base + ch_type.getBMIDEOffset();
+        self.queue.setup();
+    }
+
+    fn submitAndWait(self: *Channel, req: *Request) !void {
+        var state = self.lock.lock_irq_disable();
+        self.queue.addTail(&req.list);
+        self.startNext();
+
+        while (!req.isDone()) {
+            req.wq.waitAndUnlock(false, 0, &self.lock, state);
+            state = self.lock.lock_irq_disable();
+        }
+        const status = req.status;
+        self.lock.unlock_irq_enable(state);
+
+        if (status != .ATA_STATUS_COMPLETE)
+            return kernel.errors.PosixError.EIO;
+    }
+
+    // Should be called with lock held
+    fn complete(self: *Channel) void {
+        const req = self.current orelse return;
+        const bm_status = arch.io.inb(self.bmide_base + BMIDE_STATUS);
+        if (bm_status & BMIDE_STATUS_INTERRUPT == 0)
+            return;
+
+        const ata_status = req.drive.ataReadReg(ATA_REG_STATUS);
+        arch.io.outb(self.bmide_base + BMIDE_COMMAND, 0);
+        arch.io.outb(self.bmide_base + BMIDE_STATUS, bm_status | 0x06);
+
+        if (bm_status & BMIDE_STATUS_ERROR != 0 or
+            ata_status & (ATA_SR_ERR | ATA_SR_DF) != 0
+        ) {
+            kernel.logger.ERROR(
+                "DMA transfer error. BMIDE: 0x{X}, ATA: 0x{X}",
+                .{bm_status, ata_status}
+            );
+            req.status = .ATA_STATUS_ERROR;
+        } else {
+            req.status = .ATA_STATUS_COMPLETE;
+        }
+
+        self.current = null;
+        self.startNext();
+        req.wq.wakeUpOne();
+    }
+
+    // Should be called with lock held
+    fn startNext(self: *Channel) void {
+        while (self.current == null and !self.queue.isEmpty()) {
+            const req = self.queue.next.?.entry(Request, "list");
+            req.list.del();
+            req.list.setup();
+
+            if (self.issue(req)) {
+                self.current = req;
+            } else {
+                req.status = .ATA_STATUS_ERROR;
+                req.wq.wakeUpOne();
+            }
+        }
+    }
+
+    fn issue(self: *Channel, req: *Request) bool {
+        const drive = req.drive;
+        const is_read = req.op == .ATA_OP_READ;
+        const bm_dir: u8 = if (is_read) BMIDE_CMD_READ else 0;
+        const cmd: u8 = if (is_read) ATA_CMD_READ_DMA else ATA_CMD_WRITE_DMA;
+
+        drive.ataWriteReg(
+            ATA_REG_HDDEVSEL,
+            drive.device_cmd | @as(u8, @truncate((req.lba >> 24) & 0x0F))
+        );
+        drive.delay();
+        if (!drive.waitReady()) {
+            kernel.logger.ERROR("Drive not ready", .{});
+            return false;
+        }
+
+        req.dma.fillPRDT(@as(u16, req.sectors) * ATADrive.SECTOR_SIZE);
+        const status = arch.io.inb(self.bmide_base + BMIDE_STATUS);
+        arch.io.outb(self.bmide_base + BMIDE_STATUS, status | 0x06);
+        arch.io.outb(self.bmide_base + BMIDE_COMMAND, bm_dir);
+        arch.io.outl(self.bmide_base + BMIDE_PRDT_ADDR, req.dma.prdt_phys);
+
+        drive.ataWriteReg(ATA_REG_SECCOUNT0, req.sectors);
+        drive.ataWriteReg(ATA_REG_LBA0, @truncate(req.lba));
+        drive.ataWriteReg(ATA_REG_LBA1, @truncate(req.lba >> 8));
+        drive.ataWriteReg(ATA_REG_LBA2, @truncate(req.lba >> 16));
+
+        req.status = .ATA_STATUS_BUSY;
+        arch.io.outb(self.bmide_base + BMIDE_COMMAND, bm_dir | BMIDE_CMD_START);
+        drive.ataWriteReg(ATA_REG_COMMAND, cmd);
+        return true;
+    }
+};
+
+var channels: [2]Channel = .{ .{}, .{} };
 
 pub const ATADrive = struct {
     name: [41]u8 = @splat(0),
     channel: ChannelType = .PRIMARY_MASTER,
+    chan: *Channel,
 
     io_base: u16 = 0,
     ctrl_base: u16 = 0,
@@ -206,19 +375,14 @@ pub const ATADrive = struct {
     irq_enabled: bool = false,
 
     // DMA
-    prdt_phys: usize = 0,
-    prdt_virt: usize = 0,
-    dma_buff_phys: usize = 0,
-    dma_buff_virt: usize = 0,
-    dma_initialized: bool = false,
+    dma: DMABuffer = undefined,
+    dma_lock: kernel.Mutex = kernel.Mutex.init(),
 
     partitions: std.ArrayList(*part.Partition) = undefined,
 
     pub const SECTOR_SIZE = 512;
     pub const DMA_BUFFER_PAGES = 8;
     const TIMEOUT_READY = 10000;
-    const TIMEOUT_DMA = 10000000;
-    const STATUS_READ_COUNT = 15;
 
     fn init(
         ch_type: ChannelType,
@@ -227,6 +391,7 @@ pub const ATADrive = struct {
     ) ?ATADrive {
         var drv = ATADrive{
             .channel = ch_type,
+            .chan = &channels[ch_type.getBus()],
             .io_base = ch_type.getIOReg(),
             .ctrl_base = ch_type.getStatusReg(),
             .bmide_base = bmide_base + ch_type.getBMIDEOffset(),
@@ -237,12 +402,6 @@ pub const ATADrive = struct {
         drv.lba28 = @as(*u32, @ptrCast(@alignCast(&ide_buf[60]))).*;
         drv.lba48 = @as(*u64, @ptrCast(@alignCast(&ide_buf[100]))).*;
         return drv;
-    }
-
-    fn selectChannel(self: *const ATADrive) void {
-        if (self.channel != current_channel) {
-            ideSelectChannel(self.channel);
-        }
     }
 
     fn initDMA(self: *ATADrive) void {
@@ -277,54 +436,18 @@ pub const ATADrive = struct {
         }
         kernel.mm.mem_lock.unlock_irq_enable(lock_state);
 
-        self.prdt_phys = phys;
-        self.prdt_virt = virt;
-        self.dma_buff_phys = buff_phys;
-        self.dma_buff_virt = buff_virt;
-
-        const prdt: *PRDEntry = @ptrFromInt(virt);
-        prdt.phys = buff_phys;
-        prdt.size = 8 * kernel.mm.PAGE_SIZE;
-        prdt.reserved = 0;
-        prdt.eot = 0x80;
-
-        const status = arch.io.inb(self.bmide_base + BMIDE_STATUS);
-        arch.io.outb(self.bmide_base + BMIDE_STATUS, status | 0x06);
-        arch.io.outb(self.bmide_base + BMIDE_COMMAND, 0x00);
-
-        arch.io.outl(self.bmide_base + BMIDE_PRDT_ADDR, @as(u32, @intCast(phys)));
-        self.dma_initialized = true;
+        self.dma = .{
+            .prdt_phys = phys,
+            .prdt_virt = virt,
+            .phys = buff_phys,
+            .virt = buff_virt,
+        };
     }
 
     fn delay(self: *const ATADrive) void {
         for (0..4) |_| {
             _ = arch.io.inb(self.ctrl_base);
         }
-    }
-
-    fn poll_ide(self: *const ATADrive) void {
-        self.delay();
-        while (self.ataReadReg(ATA_REG_STATUS) & ATA_SR_BSY != 0) {}
-        var status: u8 = 0;
-        while (status & ATA_SR_DRQ == 0) {
-            status = self.ataReadReg(ATA_REG_STATUS);
-            if (status & ATA_SR_ERR != 0) {
-                kernel.logger.INFO("error in polling", .{});
-                return;
-            }
-        }
-    }
-
-    fn waitNotBusy(self: *const ATADrive) bool {
-        var timeout: u32 = TIMEOUT_READY;
-        while (timeout > 0) {
-            const status = self.ataReadReg(ATA_REG_STATUS);
-            if (status & ATA_SR_BSY == 0) {
-                return true;
-            }
-            timeout -= 1;
-        }
-        return false;
     }
 
     fn waitReady(self: *const ATADrive) bool {
@@ -339,118 +462,12 @@ pub const ATADrive = struct {
         return false;
     }
 
-    fn waitDataReady(self: *const ATADrive) bool {
-        if (!self.waitNotBusy()) return false;
-        var timeout: u32 = TIMEOUT_READY;
-        while (timeout > 0) {
-            const status = self.ataReadReg(ATA_REG_STATUS);
-            if (status & ATA_SR_ERR != 0) {
-                const err = self.ataReadReg(ATA_REG_ERROR);
-                kernel.logger.ERROR("ATA Error: status=0x{X}, error=0x{X}", .{status, err});
-                return false;
-            }
-            if (status & ATA_SR_DRQ != 0) return true;
-            timeout -= 1;
-        }
-        return false;
-    }
-
-    fn writeSectorsDMA(self: *const ATADrive, lba: u32, num_sectors: u8) !void {
-        self.selectDeviceLBA(lba);
-        if (!self.dma_initialized or !self.waitReady()) {
-            kernel.logger.ERROR("Drive not ready", .{});
-            return;
-        }
-
-        const prdt: *PRDEntry = @ptrFromInt(self.prdt_virt);
-        const transfer_size = @as(u16, if (num_sectors == 0) 64 else num_sectors) * 512;
-        prdt.size = transfer_size;
-
-        const status = arch.io.inb(self.bmide_base + BMIDE_STATUS);
-        arch.io.outb(self.bmide_base + BMIDE_STATUS, status | 0x06);
-        const prev_reg = arch.io.inb(self.bmide_base + BMIDE_COMMAND);
-        const read: u8 = BMIDE_CMD_READ;
-        arch.io.outb(self.bmide_base + BMIDE_COMMAND, prev_reg & ~read);
-
-        const device_cmd: u8 = self.device_cmd | @as(u8, @truncate((lba >> 24) & 0x0F));
-        self.ataWriteReg(ATA_REG_SECCOUNT0, num_sectors);
-        self.ataWriteReg(ATA_REG_LBA0, @truncate(lba));
-        self.ataWriteReg(ATA_REG_LBA1, @truncate(lba >> 8));
-        self.ataWriteReg(ATA_REG_LBA2, @truncate(lba >> 16));
-        self.ataWriteReg(ATA_REG_HDDEVSEL, device_cmd);
-
-        arch.io.outb(self.bmide_base + BMIDE_COMMAND, BMIDE_CMD_START);
-        self.ataWriteReg(ATA_REG_COMMAND, ATA_CMD_WRITE_DMA);
-
-        self.delay();
-        try self.waitDMA();
-        return;
-    }
-
-    pub fn readSectorsDMA(self: *const ATADrive, lba: u32, num_sectors: u8) !void {
-        self.selectDeviceLBA(lba);
-        if (!self.dma_initialized or !self.waitReady()) {
-            kernel.logger.ERROR("Drive not ready", .{});
-            return;
-        }
-
-        const prdt: *PRDEntry = @ptrFromInt(self.prdt_virt);
-        const transfer_size = @as(u16, if (num_sectors == 0) 256 else num_sectors) * 512;
-        prdt.size = transfer_size;
-
-        const status = arch.io.inb(self.bmide_base + BMIDE_STATUS);
-        arch.io.outb(self.bmide_base + BMIDE_STATUS, status | 0x06);
-        arch.io.outb(self.bmide_base + BMIDE_COMMAND, BMIDE_CMD_READ);
-
-        const device_cmd: u8 = self.device_cmd | @as(u8, @truncate((lba >> 24) & 0x0F));
-        self.ataWriteReg(ATA_REG_SECCOUNT0, num_sectors);
-        self.ataWriteReg(ATA_REG_LBA0, @truncate(lba));
-        self.ataWriteReg(ATA_REG_LBA1, @truncate(lba >> 8));
-        self.ataWriteReg(ATA_REG_LBA2, @truncate(lba >> 16));
-        self.ataWriteReg(ATA_REG_HDDEVSEL, device_cmd);
-
-        arch.io.outb(self.bmide_base + BMIDE_COMMAND, BMIDE_CMD_START);
-        self.ataWriteReg(ATA_REG_COMMAND, ATA_CMD_READ_DMA);
-
-        self.delay();
-        try self.waitDMA();
-        return;
-    }
-
-    fn waitDMA(self: *const ATADrive) !void {
-        var timeout: u32 = TIMEOUT_DMA;
-
-        while (timeout > 0) {
-            const bmide_status = arch.io.inb(self.bmide_base + BMIDE_STATUS);
-            const ata_status = self.ataReadReg(ATA_REG_STATUS);
-
-            if (bmide_status & BMIDE_STATUS_ERROR != 0 or ata_status & ATA_SR_ERR != 0) {
-                kernel.logger.ERROR("DMA transfer error. BMIDE: 0x{X}, ATA: 0x{X}", .{bmide_status, ata_status});
-                self.stopDMA();
-                return kernel.errors.PosixError.EIO;
-            }
-
-            if (bmide_status & BMIDE_STATUS_INTERRUPT != 0 and ata_status & ATA_SR_BSY == 0) {
-                // kernel.logger.INFO("Read DMA finished successfully|", .{});
-                self.stopDMA();
-                arch.io.outb(self.bmide_base + BMIDE_STATUS, bmide_status | BMIDE_STATUS_INTERRUPT);
-                self.delay();
-                // const sector: []const u8 = @as([*]u8, @ptrFromInt(self.dma_buff_virt))[0..512];
-                // if (!std.mem.allEqual(u8, sector, 0)) {
-                //     kernel.logger.INFO("DATA: {s}", .{sector});
-                // }
-                return ;
-            }
-            timeout -= 1;
-        }
-
-        kernel.logger.ERROR("DMA transfer timeout", .{});
-        self.stopDMA();
-        return kernel.errors.PosixError.EIO;
-    }
-
-    fn stopDMA(self: *const ATADrive) void {
-        arch.io.outb(self.bmide_base + BMIDE_COMMAND, 0x00);
+    // Should be called with dma_lock held, until the caller
+    // is done with the DMA buffer
+    pub fn transfer(self: *ATADrive, op: ATA_Operation, lba: u32, sectors: u8) !void {
+        var req: Request = undefined;
+        req.setup(self, op, lba, sectors, &self.dma);
+        try self.chan.submitAndWait(&req);
     }
 
     inline fn ataWriteReg(channel: *const ATADrive, reg: u8, value: u8) void {
@@ -460,47 +477,20 @@ pub const ATADrive = struct {
     inline fn ataReadReg(channel: *const ATADrive, reg: u8) u8 {
         return arch.io.inb(channel.io_base + reg);
     }
-
-    pub fn read_full_drive_dma(self: *const ATADrive) void {
-        // self.selectChannel();
-        const num_sec: u32 = 1;
-        for (0..self.lba28 / num_sec) |i| {
-            const lba = i * num_sec;
-            self.readSectorsDMA(lba, 1) catch {};
-        }
-    }
-
-    fn setDMAAddr(self: *const ATADrive) void {
-        const status = arch.io.inb(self.bmide_base + BMIDE_STATUS);
-        arch.io.outb(self.bmide_base + BMIDE_STATUS, status | 0x06);
-        arch.io.outb(self.bmide_base + BMIDE_COMMAND, 0x00);
-        arch.io.outl(self.bmide_base + BMIDE_PRDT_ADDR, self.prdt_phys);
-    }
-
-    fn selectDeviceLBA(self: *const ATADrive, lba: u32) void {
-        var devsel: u8 = if (self.channel.isMaster()) 0xE0 else 0xF0;
-        devsel |= @as(u8, @truncate((lba >> 24) & 0x0F));
-        self.ataWriteReg(ATA_REG_HDDEVSEL, devsel);
-        self.delay();
-        self.setDMAAddr();
-        current_channel = self.channel;
-    }
 };
 
 var ide_buf: [*]u16 = undefined;
 
-pub fn ata_primary(_: ?*anyopaque) callconv(.c) void {
-    // kernel.logger.DEBUG("primary\n", .{});
-}
-
-pub fn ata_secondary(_: ?*anyopaque) callconv(.c) void {
-    kernel.logger.DEBUG("secondary\n", .{});
+fn ata_interrupt(arg: ?*anyopaque) callconv(.c) void {
+    const channel: *Channel = @ptrCast(@alignCast(arg.?));
+    const state = channel.lock.lock_irq_disable();
+    defer channel.lock.unlock_irq_enable(state);
+    channel.complete();
 }
 
 fn ideSelectChannel(ch_type: ChannelType) void {
     const io_base: u16 = ch_type.getIOReg();
     const cmd: u8 = if (ch_type.isMaster()) 0xE0 else 0xF0;
-    current_channel = ch_type;
     arch.io.outb(io_base + ATA_REG_HDDEVSEL, cmd);
     for (0..4) |_| {
         _ = arch.io.inb(ch_type.getStatusReg());
@@ -538,8 +528,8 @@ fn ata_identify(ch_type: ChannelType) u8 {
     }
     irq.registerHandler(
         ch_type.getIRQ(),
-        if (ch_type.isPrimary()) ata_primary else ata_secondary,
-        null
+        ata_interrupt,
+        &channels[ch_type.getBus()]
     );
     return 1;
 }
@@ -694,6 +684,9 @@ pub fn ata_init(pci_device: *pci.PCIDevice) void {
             return;
         };
         pci_device.dev.data = @ptrCast(manager);
+        const bmide_base: u16 = @truncate(pci_device.bar4 & 0xFFF0);
+        channels[ATA_PRIMARY].setup(.PRIMARY_MASTER, bmide_base);
+        channels[ATA_SECONDARY].setup(.SECONDARY_MASTER, bmide_base);
         inline for (std.meta.tags(ChannelType)) |channel| {
             if (ata_probe_channel(
                 channel,
@@ -802,7 +795,6 @@ fn ata_read(file: *kernel.fs.File, buff: [*]u8, size: usize) !usize {
             if (lba > ata_dev.lba28)
                 return 0;
         }
-        // ata_dev.selectChannel();
 
         var _size: u32 = @intCast(size);
         if (_size > 64 * ATADrive.SECTOR_SIZE)
@@ -814,9 +806,12 @@ fn ata_read(file: *kernel.fs.File, buff: [*]u8, size: usize) !usize {
         }
         const offset: u32 = @as(u32, @intCast(file.pos)) % ATADrive.SECTOR_SIZE;
         const sectors_to_read: u8 = @intCast((to_read + offset) / ATADrive.SECTOR_SIZE);
-        try ata_dev.readSectorsDMA(lba, sectors_to_read);
 
-        const dma_buf: [*]u8 = @ptrFromInt(ata_dev.dma_buff_virt);
+        ata_dev.dma_lock.lock();
+        defer ata_dev.dma_lock.unlock();
+        try ata_dev.transfer(.ATA_OP_READ, lba, sectors_to_read);
+
+        const dma_buf: [*]u8 = @ptrFromInt(ata_dev.dma.virt);
         @memcpy(buff[0.._size], dma_buf[offset..offset + _size]);
 
         file.pos += _size;
@@ -849,10 +844,13 @@ fn ata_write(file: *kernel.fs.File, buff: [*]const u8, size: usize) !usize {
 
         if (size < to_write)
             to_write = @intCast(size);
-        try ata_dev.readSectorsDMA(lba, 1);
-        const dma_buf: [*]u8 = @ptrFromInt(ata_dev.dma_buff_virt);
+
+        ata_dev.dma_lock.lock();
+        defer ata_dev.dma_lock.unlock();
+        try ata_dev.transfer(.ATA_OP_READ, lba, 1);
+        const dma_buf: [*]u8 = @ptrFromInt(ata_dev.dma.virt);
         @memcpy(dma_buf[offset..offset + to_write], buff[0..to_write]);
-        try ata_dev.writeSectorsDMA(lba, 1);
+        try ata_dev.transfer(.ATA_OP_WRITE, lba, 1);
         return to_write;
     }
     return 0;
