@@ -62,6 +62,7 @@ fn inet_create(socket_type: u16, protocol: u8) !*krn.socket.Socket {
         },
         else => {
             // TODO: other types
+            return krn.errors.PosixError.ESOCKTNOSUPPORT;
         },
     }
     return &socket.sock;

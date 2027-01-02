@@ -18,33 +18,34 @@ pub const Driver = struct {
     remove: *const fn(*Driver, *dev.Device) anyerror!void,
 
     pub fn register(self: *Driver, bus: *Bus) !void {
-        bus.drivers_mutex.lock();
-        if (bus.drivers) |head| {
-            head.list.addTail(&self.list);
-        } else {
-            bus.drivers = self;
-        }
-
-        self.major = dev.dev_t.find_major() catch |err| {
-            // remove driver and return error.
-            if (bus.drivers == self) {
-                bus.drivers = null;
+        {
+            bus.drivers_mutex.lock();
+            defer bus.drivers_mutex.unlock();
+            if (bus.drivers) |head| {
+                head.list.addTail(&self.list);
             } else {
+                bus.drivers = self;
             }
-            return err;
-        };
 
-        if (bus.sysfs_drivers) |d| {
-            _ = try d.inode.ops.create(
-                d.inode,
-                self.name,
-                kern.fs.UMode.regular(),
-                d
-            );
+            errdefer {
+                if (bus.drivers == self) {
+                    bus.drivers = null;
+                } else {
+                    self.list.del();
+                }
+            }
+
+            self.major = try dev.dev_t.find_major();
+
+            if (bus.sysfs_drivers) |d| {
+                _ = try d.inode.ops.create(
+                    d.inode,
+                    self.name,
+                    kern.fs.UMode.regular(),
+                    d
+                );
+            }
         }
-
-        bus.drivers_mutex.unlock();
-
 
         bus.device_mutex.lock();
         defer bus.device_mutex.unlock();
@@ -53,6 +54,7 @@ pub const Driver = struct {
             while (it.next()) |node| {
                 const bus_dev: *dev.Device = node.curr.entry(dev.Device, "list");
                 bus_dev.lock.lock();
+                defer bus_dev.lock.unlock();
                 if (bus_dev.driver == null) {
                     // Match device with driver
                     if (bus.match(self, bus_dev)) {
@@ -60,20 +62,21 @@ pub const Driver = struct {
                         // Probe the device
                         bus_dev.id.major = self.major;
                         kern.logger.INFO("Probing dev {s} with driver {s}", .{bus_dev.name, self.name});
-                        bus_dev.id.minor = try self.getFreeMinor();
+                        bus_dev.id.minor = self.getFreeMinor() catch |err| {
+                            bus_dev.driver = null;
+                            bus_dev.id.major = 0;
+                            return err;
+                        };
                         kern.logger.INFO("dev {s} added with id {any}", .{bus_dev.name, bus_dev.id});
                         self.probe(self, bus_dev) catch {
                             kern.logger.ERROR("Probe failed", .{});
                             bus_dev.driver = null;
-                            bus_dev.lock.unlock();
                             bus_dev.id.major = 0;
                             self.minor_set.unset(bus_dev.id.minor);
                             continue;
                         };
-                        bus_dev.lock.unlock();
                     }
                 }
-                bus_dev.lock.unlock();
             }
         }
         return ;
