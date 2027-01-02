@@ -25,29 +25,31 @@ pub const Iterator = struct {
     }
 
     pub fn isLast(self: *Iterator) bool {
-        return self.curr.next == self.head;
+        return self.curr.next == null or self.curr.next == self.head;
     }
 
     pub fn toEnd(self: *Iterator) void {
         self.used = true;
-        self.curr = self.head.prev.?;
+        self.curr = self.head.prev orelse self.head;
     }
 };
 
 pub const ListHead = extern struct {
-    next: ?*ListHead,
-    prev: ?*ListHead,
+    next: ?*ListHead = null,
+    prev: ?*ListHead = null,
 
     pub fn init() ListHead {
-        return .{
-            .next = null,
-            .prev = null,
-        };
+        return .{};
     }
 
     pub fn setup(self: *ListHead) void {
         self.next = self;
         self.prev = self;
+    }
+
+    inline fn ensureSetup(self: *ListHead) void {
+        if (self.next == null or self.prev == null)
+            self.setup();
     }
 
     pub fn iterator(self: *ListHead) Iterator {
@@ -59,23 +61,17 @@ pub const ListHead = extern struct {
     }
 
     pub fn add(self: *ListHead, new: *ListHead) void {
-        const next = self.next;
-        self.next = new;
+        self.ensureSetup();
+        const next = self.next.?;
         new.prev = self;
         new.next = next;
-        if (next) |nxt| {
-            nxt.prev = new;
-        }
+        next.prev = new;
+        self.next = new;
     }
 
     pub fn addTail(self: *ListHead, new: *ListHead) void {
-        if (self.prev == null) {
-            new.next = self;
-            self.prev = new;
-            new.prev = null;
-        } else {
-            self.prev.?.add(new);
-        }
+        self.ensureSetup();
+        self.prev.?.add(new);
     }
 
     pub fn del(self: *ListHead) void {
@@ -94,7 +90,7 @@ pub const ListHead = extern struct {
     }
 
     pub fn isEmpty(self: *ListHead) bool {
-        return self.next == self;
+        return self.next == null or self.next == self;
     }
 };
 

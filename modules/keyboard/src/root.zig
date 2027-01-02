@@ -20,6 +20,10 @@ var kbd_driver = pdrv.PlatformDriver {
         .minor_set = std.bit_set.Array(usize, 256).empty,
         .minor_mutex = krn.Mutex{
             .locked = std.atomic.Value(bool).init(false),
+            .wq = .{
+                .list = .{},
+                .lock = .{ .locked = std.atomic.Value(bool).init(false) },
+            },
         },
     },
     .probe = kbd_probe,

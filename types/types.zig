@@ -887,8 +887,8 @@ pub const kernel = struct {
         };
 
         pub const ListHead = extern struct {
-            next : ?*kernel.list.ListHead,
-            prev : ?*kernel.list.ListHead,
+            next : ?*kernel.list.ListHead= null,
+            prev : ?*kernel.list.ListHead= null,
         };
 
     };
@@ -1058,6 +1058,8 @@ pub const kernel = struct {
     pub extern fn timerHandler(?*anyopaque)void;
     pub const Mutex = struct {
         locked : std.atomic.Value(bool),
+        owner : ?*kernel.task.Task= null,
+        wq : kernel.wq.WaitQueueHead,
     };
 
     pub const Spinlock = struct {
