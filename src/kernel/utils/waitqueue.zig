@@ -26,8 +26,8 @@ pub const WaitQueueNode = struct {
 };
 
 pub const WaitQueueHead = struct {
-    list: lst.ListHead,
-    lock: krn.Spinlock,
+    list: lst.ListHead = lst.ListHead.init(),
+    lock: krn.Spinlock = krn.Spinlock.init(),
 
     pub fn init() WaitQueueHead {
         return WaitQueueHead{
